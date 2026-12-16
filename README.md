@@ -43,12 +43,13 @@ aws-chatbot/
 ├── infra/                  # AWS CDK（Python）
 │   ├── app.py              # CDK アプリのエントリポイント（リージョンの指定など）
 │   ├── infra_stack.py      # DynamoDB / Lambda / API Gateway / S3 / CloudFront の定義
+│   ├── github_oidc_stack.py # GitHub Actions からデプロイするための OIDC プロバイダーと IAM ロール
 │   ├── tests/              # スタックのテスト（CDK の assertions）
 │   ├── cdk.json
 │   ├── requirements.txt
 │   └── requirements-dev.txt
 ├── .github/workflows/
-│   ├── deploy.yml          # PR でのテストと cdk synth
+│   ├── deploy.yml          # テストと cdk synth、main への push で cdk deploy
 │   └── branch-policy.yml   # PR の向きとブランチ名の検査
 ├── docs/images/            # README の画像（アーキテクチャ構成図）
 └── LICENSE                 # MIT License
@@ -118,7 +119,7 @@ npx --yes aws-cdk@2 synth
 npx --yes aws-cdk@2 bootstrap aws://<AWS_ACCOUNT_ID>/ap-northeast-1
 
 # 実際にデプロイ（承認プロンプトをスキップする場合は --require-approval never）
-npx --yes aws-cdk@2 deploy --require-approval never
+npx --yes aws-cdk@2 deploy AwsChatbotStack --require-approval never
 ```
 
 デプロイが完了すると、以下がターミナルに出力されます。
@@ -163,6 +164,37 @@ curl -s -X POST "<ApiURLの値>" \
   -d '{"session_id": "<上で返ってきたsession_id>", "message": "さっき何て自己紹介した？"}'
 ```
 
+### 4. GitHub Actions の変数と Secret の設定（自動デプロイを使う場合）
+
+main への push で GitHub Actions から `cdk deploy` するには、次を行います。変数を登録しなければ、デプロイはスキップされます。
+
+GitHub Actions は OIDC で IAM ロールを引き受けて AWS にデプロイするので、アクセスキーは使いません。ロールは `AwsChatbotGitHubOidcStack` で作ります。
+
+- 引き受けられるのは、このリポジトリの `main` ブランチで動くワークフローだけ
+- ロールに付けるのは、`cdk bootstrap` が作ったロール（`cdk-hnb659fds-*`）を引き受ける権限だけ
+
+```bash
+cd infra
+npx --yes aws-cdk@2 deploy AwsChatbotGitHubOidcStack
+```
+
+OIDC プロバイダーは AWS アカウントに 1 つしか作れません。ほかのプロジェクトですでに作っている場合は、`github_oidc_stack.py` で既存のプロバイダーを参照するように変えてください。
+
+リポジトリの **Settings → Secrets and variables → Actions** に、次の 2 つを登録します。
+
+| 名前 | 種類 | 説明 |
+|---|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | Variable | `AwsChatbotGitHubOidcStack` の出力 `DeployRoleArn`（`arn:aws:iam::<account-id>:role/aws-chatbot-github-actions`）。未登録だとデプロイはスキップされる |
+| `AWS_ACCOUNT_ID` | Secret | AWS のアカウント ID。ワークフローでは値を使わず、ログで伏せるためだけに参照する |
+
+リポジトリは公開していて、Actions のログは誰でも読めます。アカウント ID はロールの ARN やスタックの ARN に含まれ、変数の値はログで伏せられません。Secret に登録した値は、ログのどこに出ても（文字列の一部でも）`***` に置き換わります。`AWS_DEPLOY_ROLE_ARN` だけを登録して `AWS_ACCOUNT_ID` を登録しないと、デプロイは最初に止まります。
+
+```bash
+gh variable set AWS_DEPLOY_ROLE_ARN --body "$(aws cloudformation describe-stacks --stack-name AwsChatbotGitHubOidcStack \
+  --region ap-northeast-1 --query "Stacks[0].Outputs[?OutputKey=='DeployRoleArn'].OutputValue" --output text)"
+aws sts get-caller-identity --query Account --output text | gh secret set AWS_ACCOUNT_ID
+```
+
 ## テスト
 
 AWS にはつながずに、手元だけで動きます。
@@ -201,6 +233,7 @@ pytest
 - `bedrock:InvokeModel` の権限が、推論プロファイルと東京・大阪のモデルだけに絞られている
 - API に流量制限（10 req/s、burst 20）がかかっている
 - DynamoDB の TTL が有効で、S3 バケットが非公開になっている
+- GitHub Actions 用のロールを引き受けられるのは、このリポジトリの main ブランチだけで、権限は `cdk bootstrap` のロールを引き受けることだけ
 
 ## CI/CD フロー
 
@@ -208,10 +241,10 @@ GitHub Actions で次のワークフローが動きます。
 
 | ワークフロー | 動くとき | 内容 |
 |---|---|---|
-| `deploy.yml` | main・develop 向けの PR で、`backend/`・`infra/`・`frontend/` を変えたとき（リリース PR の develop → main は除く） | Lambda とインフラのテスト（上の「テスト」と同じもの）と、`cdk synth` による CloudFormation テンプレートの合成。AWS の認証情報は使わない |
+| `deploy.yml` | main・develop 向けの PR、main への push、手動実行で、`backend/`・`infra/`・`frontend/` を変えたとき（リリース PR の develop → main は除く） | `test`: Lambda とインフラのテスト（上の「テスト」と同じもの）と、`cdk synth` による CloudFormation テンプレートの合成。AWS の認証情報は使わない<br>`deploy`: main でだけ、`test` のあとに `cdk deploy AwsChatbotStack` を行う。変数 `AWS_DEPLOY_ROLE_ARN` がなければスキップする |
 | `branch-policy.yml` | main・develop 向けのすべての PR | PR の向き（`feature/*`・`fix/*` → `develop`、`develop` → `main` など）とブランチ名の検査。通らないとマージできない |
 
-デプロイは自動化しておらず、上の「セットアップ手順」のとおり手元から `cdk deploy` で行います。
+API は認証なしで Bedrock を呼べるため、`cdk deploy` が表示する `SiteURL`・`ApiURL` は Actions のログに出しません。URL は手元から `aws cloudformation describe-stacks --stack-name AwsChatbotStack` で確認します。
 
 ## ライセンス
 
