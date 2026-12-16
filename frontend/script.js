@@ -25,8 +25,17 @@ function appendMessage(role, text) {
 let socket = null;
 // the reply currently being streamed: { thinkingEl, replyEl }
 let pending = null;
+// give up if the server sends nothing for this long (e.g. the Lambda timed out)
+const REPLY_TIMEOUT_MS = 60000;
+let replyTimer = null;
+
+function waitForServer() {
+  clearTimeout(replyTimer);
+  replyTimer = setTimeout(() => showError("応答がありません"), REPLY_TIMEOUT_MS);
+}
 
 function finishReply() {
+  clearTimeout(replyTimer);
   pending = null;
   input.disabled = false;
   input.focus();
@@ -41,6 +50,7 @@ function showError(message) {
 
 function handleServerMessage(event) {
   if (!pending) return;
+  waitForServer();
   const data = JSON.parse(event.data);
   if (data.type === "delta") {
     if (!pending.replyEl) {
@@ -49,7 +59,14 @@ function handleServerMessage(event) {
     }
     pending.replyEl.textContent += data.text;
     messagesEl.scrollTop = messagesEl.scrollHeight;
+  } else if (data.type === "status") {
+    // e.g. a web search: show it, then continue the reply in a new bubble below
+    pending.thinkingEl.remove();
+    appendMessage("status", data.text);
+    pending.replyEl = null;
+    pending.thinkingEl = appendMessage("assistant thinking", "...");
   } else if (data.type === "done") {
+    pending.thinkingEl.remove();
     finishReply();
   } else if (data.type === "error") {
     showError(data.error);
@@ -90,6 +107,7 @@ form.addEventListener("submit", async (event) => {
   try {
     const ws = await getSocket();
     ws.send(JSON.stringify({ action: "sendMessage", session_id: getSessionId(), message: text }));
+    waitForServer();
   } catch (err) {
     showError(err.message);
   }

@@ -12,6 +12,7 @@ from infra_stack import (  # noqa: E402
     HOURLY_COST_ALARM_USD,
     INFERENCE_PROFILE_ID,
     METRICS_NAMESPACE,
+    TAVILY_API_KEY_PARAMETER,
     ChatbotStack,
 )
 
@@ -34,7 +35,7 @@ def test_lambda_uses_inference_profile(template):
         {
             "Runtime": "python3.12",
             "Handler": "app.handler",
-            "Timeout": 30,
+            "Timeout": 60,
             "MemorySize": 256,
             "Environment": {
                 "Variables": {"TABLE_NAME": Match.any_value(), "MODEL_ID": INFERENCE_PROFILE_ID}
@@ -221,3 +222,30 @@ def test_no_lambda_can_recreate_its_log_group(template):
     for function_id, function in template.find_resources("AWS::Lambda::Function").items():
         role_id = function["Properties"]["Role"]["Fn::GetAtt"][0]
         assert deny in statements(role_id, roles[role_id]), function_id
+
+
+def test_lambda_can_read_only_the_tavily_api_key(template):
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "Environment": {
+                "Variables": Match.object_like({"TAVILY_API_KEY_PARAMETER": TAVILY_API_KEY_PARAMETER})
+            }
+        },
+    )
+    template.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        {
+                            "Action": "ssm:GetParameter",
+                            "Effect": "Allow",
+                            "Resource": f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{TAVILY_API_KEY_PARAMETER}",
+                        }
+                    ]
+                )
+            }
+        },
+    )

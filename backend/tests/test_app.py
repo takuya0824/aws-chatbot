@@ -1,3 +1,4 @@
+import io
 import json
 import uuid
 
@@ -98,6 +99,8 @@ def test_streams_chunks_in_order_and_saves_turn(app, bedrock, connection, monkey
     assert str(uuid.UUID(session_id)) == session_id
     assert bedrock.calls[0]["modelId"] == "test-model"
     assert bedrock.calls[0]["messages"] == [_user("はじめまして")]
+    # Tavily のキーがなければ、検索の道具は渡さない
+    assert "toolConfig" not in bedrock.calls[0]
 
     items = _items(app, session_id)
     assert [(i["role"], i["text"]) for i in items] == [
@@ -134,8 +137,8 @@ def test_records_token_usage_as_metrics(app, bedrock, connection, capsys):
     [log] = _metric_logs(capsys)
     [directive] = log["_aws"]["CloudWatchMetrics"]
     assert directive["Namespace"] == "TestChatbot"
-    assert [m["Name"] for m in directive["Metrics"]] == ["InputTokens", "OutputTokens"]
-    assert (log["InputTokens"], log["OutputTokens"]) == (12, 34)
+    assert [m["Name"] for m in directive["Metrics"]] == ["InputTokens", "OutputTokens", "WebSearches"]
+    assert (log["InputTokens"], log["OutputTokens"], log["WebSearches"]) == (12, 34, 0)
 
 
 def test_model_failure_sends_error_and_saves_nothing(app, bedrock, connection, capsys):
@@ -173,3 +176,155 @@ def test_client_gone_stops_streaming_quietly(app, bedrock, connection, capsys):
     assert connection.sent == [{"type": "delta", "text": "一"}]
     assert _items(app, SESSION_ID) == []
     assert _metric_logs(capsys) == []
+
+
+def test_system_prompt_tells_todays_date_in_jst(app, bedrock, connection, monkeypatch):
+    bedrock.reply("はい")
+    # 2023-11-14 22:13:20 UTC = 2023-11-15 07:13:20 JST
+
+    class FixedDatetime(app.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return app.datetime.fromtimestamp(1_700_000_000, tz)
+
+    monkeypatch.setattr(app, "datetime", FixedDatetime)
+
+    app.handler(_event({"message": "今日は何日？"}), None)
+
+    assert "Today is 2023-11-15 (JST)." in bedrock.calls[0]["system"][0]["text"]
+
+
+def test_searches_the_web_and_continues_the_reply(app, bedrock, connection, search, capsys):
+    bedrock.search("乃木坂46 メンバー", text="調べます。")
+    bedrock.reply("最新のメンバーは", "…です。")
+
+    app.handler(_event({"session_id": SESSION_ID, "message": "乃木坂46のメンバーを教えて"}), None)
+
+    assert search == ["乃木坂46 メンバー"]
+    assert connection.sent == [
+        {"type": "delta", "text": "調べます。"},
+        {"type": "status", "text": "「乃木坂46 メンバー」を検索しています"},
+        {"type": "delta", "text": "最新のメンバーは"},
+        {"type": "delta", "text": "…です。"},
+        {"type": "done", "session_id": SESSION_ID},
+    ]
+    assert bedrock.calls[0]["toolConfig"] == {"tools": [app.WEB_SEARCH_TOOL]}
+    # 2 回目の呼び出しには、道具を呼んだ返事と検索結果が付く
+    assert bedrock.calls[1]["messages"][1:] == [
+        {
+            "role": "assistant",
+            "content": [
+                {"text": "調べます。"},
+                {"toolUse": {"toolUseId": "tool-1-1", "name": "web_search", "input": {"query": "乃木坂46 メンバー"}}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "toolResult": {
+                        "toolUseId": "tool-1-1",
+                        "content": [{"text": "結果: 乃木坂46 メンバー"}],
+                        "status": "success",
+                    }
+                }
+            ],
+        },
+    ]
+    # 履歴には質問と、届けた返事の全文だけを保存する
+    assert [(i["role"], i["text"]) for i in _items(app, SESSION_ID)] == [
+        ("user", "乃木坂46のメンバーを教えて"),
+        ("assistant", "調べます。最新のメンバーは…です。"),
+    ]
+    [log] = _metric_logs(capsys)
+    assert (log["InputTokens"], log["OutputTokens"], log["WebSearches"]) == (24, 68, 1)
+
+
+def test_stops_searching_after_the_limit(app, bedrock, connection, search, capsys):
+    for n in range(app.MAX_SEARCHES + 1):
+        bedrock.search(f"q{n}")
+    bedrock.reply("わかった範囲で答えます")
+
+    app.handler(_event({"message": "たくさん調べて"}), None)
+
+    assert search == [f"q{n}" for n in range(app.MAX_SEARCHES)]
+    [last_result] = bedrock.calls[-1]["messages"][-1]["content"]
+    assert last_result["toolResult"]["status"] == "error"
+    assert connection.sent[-1]["type"] == "done"
+    [log] = _metric_logs(capsys)
+    assert log["WebSearches"] == app.MAX_SEARCHES
+
+
+def test_failed_search_is_reported_to_the_model(app, bedrock, connection, api_key, monkeypatch):
+    def broken_search(query, api_key):
+        raise OSError("timeout")
+
+    monkeypatch.setattr(app, "_web_search", broken_search)
+    bedrock.search("天気")
+    bedrock.reply("検索できませんでした")
+
+    app.handler(_event({"message": "今日の天気は？"}), None)
+
+    [result] = bedrock.calls[1]["messages"][-1]["content"]
+    assert result["toolResult"]["status"] == "error"
+    assert result["toolResult"]["content"] == [{"text": "The search failed."}]
+    assert connection.sent[-1]["type"] == "done"
+
+
+def test_web_search_calls_tavily(app, monkeypatch):
+    sent = {}
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout):
+        sent.update(url=request.full_url, body=json.loads(request.data), auth=request.get_header("Authorization"))
+        return Response(json.dumps({"results": [
+            {"title": "T1", "url": "https://example.com/1", "content": "C1", "score": 0.9},
+            {"title": "T2", "url": "https://example.com/2", "content": "C2", "score": 0.8},
+        ]}).encode())
+
+    monkeypatch.setattr(app.urllib.request, "urlopen", fake_urlopen)
+
+    text = app._web_search("AWS Lambda", "key-123")
+
+    assert sent == {
+        "url": "https://api.tavily.com/search",
+        "body": {"query": "AWS Lambda", "max_results": 5},
+        "auth": "Bearer key-123",
+    }
+    assert text == "T1\nhttps://example.com/1\nC1\n\nT2\nhttps://example.com/2\nC2"
+
+
+def test_api_key_is_read_from_ssm_once(app):
+    app.ssm.put_parameter(Name="/test/tavily-api-key", Value="secret", Type="SecureString")
+    assert app._tavily_api_key() == "secret"
+
+    app.ssm.delete_parameter(Name="/test/tavily-api-key")
+    assert app._tavily_api_key() == "secret"  # コンテナの中では読み直さない
+
+
+def test_api_key_added_later_is_used(app):
+    assert app._tavily_api_key() is None  # キーがなければ検索しない
+
+    app.ssm.put_parameter(Name="/test/tavily-api-key", Value="secret", Type="SecureString")
+    assert app._tavily_api_key() == "secret"
+
+
+def test_text_is_sent_in_batches(app, bedrock, connection, monkeypatch):
+    monkeypatch.setattr(app, "STREAM_FLUSH_SECONDS", 60)
+    # 起動してすぐのマシン（時計の値が小さい）でも、最初の断片はすぐ送る
+    monkeypatch.setattr(app.time, "monotonic", lambda: 1.0)
+    bedrock.reply("こん", "にち", "は")
+
+    app.handler(_event({"message": "こんにちは"}), None)
+
+    # 最初の断片はすぐ送り、残りは間隔を空けてまとめて送る（ここでは最後にまとめて）
+    assert connection.sent[:-1] == [
+        {"type": "delta", "text": "こん"},
+        {"type": "delta", "text": "にちは"},
+    ]

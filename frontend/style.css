@@ -75,6 +75,13 @@ header h1 {
   opacity: 0.6;
 }
 
+.message.status {
+  align-self: flex-start;
+  padding: 0 4px;
+  font-size: 0.85em;
+  color: #94a3b8;
+}
+
 #chat-form {
   display: flex;
   gap: 8px;

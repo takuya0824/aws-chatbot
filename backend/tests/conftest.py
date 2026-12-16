@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lambda"))
 TABLE_NAME = "test-chat-history"
 MODEL_ID = "test-model"
 METRICS_NAMESPACE = "TestChatbot"
+TAVILY_API_KEY_PARAMETER = "/test/tavily-api-key"
 
 
 @pytest.fixture
@@ -20,6 +21,7 @@ def app(monkeypatch):
     monkeypatch.setenv("TABLE_NAME", TABLE_NAME)
     monkeypatch.setenv("MODEL_ID", MODEL_ID)
     monkeypatch.setenv("METRICS_NAMESPACE", METRICS_NAMESPACE)
+    monkeypatch.setenv("TAVILY_API_KEY_PARAMETER", TAVILY_API_KEY_PARAMETER)
     monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-northeast-1")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
@@ -44,17 +46,21 @@ def app(monkeypatch):
 
 
 class FakeBedrock:
-    """converse_stream の偽物。送られた引数を記録し、決めた断片を順に返す。"""
+    """converse_stream の偽物。送られた引数を記録し、決めた返事（ラウンド）を順に返す。"""
 
     def __init__(self):
         self.calls = []
-        self._chunks = []
-        self._usage = {"inputTokens": 12, "outputTokens": 34, "totalTokens": 46}
+        self._rounds = []
         self._error = None
         self._fail_after = None
 
     def reply(self, *chunks):
-        self._chunks = list(chunks)
+        """テキストだけで終わる返事を 1 回分足す。"""
+        self._rounds.append({"chunks": list(chunks), "queries": []})
+
+    def search(self, *queries, text=""):
+        """（text を言ってから）web_search を呼ぶ返事を 1 回分足す。"""
+        self._rounds.append({"chunks": [text] if text else [], "queries": list(queries)})
 
     def fail(self, error, after_chunks=None):
         """after_chunks を指定すると、その数の断片を返したあとで失敗する。"""
@@ -65,17 +71,26 @@ class FakeBedrock:
         self.calls.append(kwargs)
         if self._error is not None and self._fail_after is None:
             raise self._error
-        return {"stream": self._events()}
+        return {"stream": self._events(self._rounds[len(self.calls) - 1])}
 
-    def _events(self):
+    def _events(self, round_):
         yield {"messageStart": {"role": "assistant"}}
-        for n, chunk in enumerate(self._chunks):
+        for n, chunk in enumerate(round_["chunks"]):
             if self._fail_after == n:
                 raise self._error
             yield {"contentBlockDelta": {"delta": {"text": chunk}, "contentBlockIndex": 0}}
-        yield {"contentBlockStop": {"contentBlockIndex": 0}}
-        yield {"messageStop": {"stopReason": "end_turn"}}
-        yield {"metadata": {"usage": self._usage, "metrics": {"latencyMs": 1}}}
+        if round_["chunks"]:
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+        for n, query in enumerate(round_["queries"], start=1):
+            yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"tool-{len(self.calls)}-{n}", "name": "web_search"}}, "contentBlockIndex": n}}
+            # 入力の JSON は分割されて届く
+            raw = json.dumps({"query": query}, ensure_ascii=False)
+            for part in (raw[:5], raw[5:]):
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": part}}, "contentBlockIndex": n}}
+            yield {"contentBlockStop": {"contentBlockIndex": n}}
+        stop = "tool_use" if round_["queries"] else "end_turn"
+        yield {"messageStop": {"stopReason": stop}}
+        yield {"metadata": {"usage": {"inputTokens": 12, "outputTokens": 34, "totalTokens": 46}, "metrics": {"latencyMs": 1}}}
 
 
 class GoneException(Exception):
@@ -101,6 +116,8 @@ class FakeConnection:
 
 @pytest.fixture
 def bedrock(app, monkeypatch):
+    # 断片ごとの送信を確かめられるよう、まとめずにすぐ送る（まとめる動きは別のテストで確かめる）
+    monkeypatch.setattr(app, "STREAM_FLUSH_SECONDS", 0)
     fake = FakeBedrock()
     monkeypatch.setattr(app, "bedrock", fake)
     return fake
@@ -111,3 +128,24 @@ def connection(app, monkeypatch):
     fake = FakeConnection()
     monkeypatch.setattr(app, "_management_client", lambda request_context: fake)
     return fake
+
+
+@pytest.fixture
+def api_key(app):
+    """Tavily のキーを（moto の）SSM に置く。置かなければ検索の道具は使われない。"""
+    app.ssm.put_parameter(Name=TAVILY_API_KEY_PARAMETER, Value="test-key", Type="SecureString")
+    return "test-key"
+
+
+@pytest.fixture
+def search(app, api_key, monkeypatch):
+    """検索を偽物に差し替える。検索した語を記録する。"""
+    queries = []
+
+    def fake_search(query, key):
+        assert key == api_key
+        queries.append(query)
+        return f"結果: {query}"
+
+    monkeypatch.setattr(app, "_web_search", fake_search)
+    return queries
