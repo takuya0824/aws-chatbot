@@ -8,6 +8,7 @@ from boto3.dynamodb.conditions import Key
 
 TABLE_NAME = os.environ["TABLE_NAME"]
 MODEL_ID = os.environ["MODEL_ID"]
+METRICS_NAMESPACE = os.environ["METRICS_NAMESPACE"]
 
 HISTORY_TURNS = 10  # number of past user+assistant turns kept as context
 TTL_SECONDS = 60 * 60 * 24  # conversation history expires after 1 day
@@ -62,6 +63,32 @@ def _save_turn(session_id: str, role: str, text: str, offset_ms: int) -> None:
     )
 
 
+def _put_usage_metrics(usage: dict) -> None:
+    # CloudWatch embedded metric format: Lambda writes this log line and
+    # CloudWatch turns it into metrics, so no extra API call is needed
+    print(
+        json.dumps(
+            {
+                "_aws": {
+                    "Timestamp": int(time.time() * 1000),
+                    "CloudWatchMetrics": [
+                        {
+                            "Namespace": METRICS_NAMESPACE,
+                            "Dimensions": [[]],
+                            "Metrics": [
+                                {"Name": "InputTokens", "Unit": "Count"},
+                                {"Name": "OutputTokens", "Unit": "Count"},
+                            ],
+                        }
+                    ],
+                },
+                "InputTokens": usage["inputTokens"],
+                "OutputTokens": usage["outputTokens"],
+            }
+        )
+    )
+
+
 def handler(event, context):
     method = event.get("requestContext", {}).get("http", {}).get("method")
     if method == "OPTIONS":
@@ -96,6 +123,7 @@ def handler(event, context):
         return _response(502, {"error": f"model invocation failed: {exc}"})
 
     reply = result["output"]["message"]["content"][0]["text"]
+    _put_usage_metrics(result["usage"])
 
     # offset_ms keeps the user/assistant pair ordered under the same millisecond
     _save_turn(session_id, "user", user_message, offset_ms=0)

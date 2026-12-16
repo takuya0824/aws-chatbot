@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lambda"))
 
 TABLE_NAME = "test-chat-history"
 MODEL_ID = "test-model"
+METRICS_NAMESPACE = "TestChatbot"
 
 
 @pytest.fixture
@@ -18,6 +19,7 @@ def app(monkeypatch):
     """DynamoDB を moto の偽物にして、Lambda のモジュールを読み込み直す。"""
     monkeypatch.setenv("TABLE_NAME", TABLE_NAME)
     monkeypatch.setenv("MODEL_ID", MODEL_ID)
+    monkeypatch.setenv("METRICS_NAMESPACE", METRICS_NAMESPACE)
     monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-northeast-1")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")

@@ -7,11 +7,14 @@ from aws_cdk import (
     aws_apigatewayv2_integrations as apigwv2_integrations,
     aws_cloudfront as cloudfront,
     aws_cloudfront_origins as origins,
+    aws_cloudwatch as cloudwatch,
+    aws_cloudwatch_actions as cloudwatch_actions,
     aws_dynamodb as dynamodb,
     aws_iam as iam,
     aws_lambda as _lambda,
     aws_s3 as s3,
     aws_s3_deployment as s3_deployment,
+    aws_sns as sns,
 )
 from constructs import Construct
 
@@ -22,6 +25,15 @@ from constructs import Construct
 BASE_MODEL_ID = "anthropic.claude-haiku-4-5-20251001-v1:0"
 INFERENCE_PROFILE_ID = "jp.anthropic.claude-haiku-4-5-20251001-v1:0"
 JP_GEO_REGIONS = ["ap-northeast-1", "ap-northeast-3"]
+
+# The Lambda publishes token usage under this namespace (embedded metric format).
+METRICS_NAMESPACE = "AwsChatbot"
+# Claude Haiku 4.5 list price (USD per million tokens), used only to estimate
+# cost for the alarm and dashboard.
+INPUT_USD_PER_MTOK = 1.0
+OUTPUT_USD_PER_MTOK = 5.0
+# Alarm when the estimated Bedrock cost within one hour reaches this amount.
+HOURLY_COST_ALARM_USD = 1.0
 
 
 class ChatbotStack(Stack):
@@ -55,6 +67,7 @@ class ChatbotStack(Stack):
             environment={
                 "TABLE_NAME": table.table_name,
                 "MODEL_ID": INFERENCE_PROFILE_ID,
+                "METRICS_NAMESPACE": METRICS_NAMESPACE,
             },
         )
         table.grant_read_write_data(chat_fn)
@@ -150,6 +163,85 @@ class ChatbotStack(Stack):
             distribution_paths=["/*"],
         )
 
+        # --- Monitoring: alarms (to an SNS topic) and a dashboard ---
+        # The topic has no subscription here so that no e-mail address lives in
+        # the repository; subscribe to it once after deploying (see README).
+        alarm_topic = sns.Topic(self, "AlarmTopic")
+        alarm_action = cloudwatch_actions.SnsAction(alarm_topic)
+
+        def token_metric(name: str) -> cloudwatch.Metric:
+            return cloudwatch.Metric(
+                namespace=METRICS_NAMESPACE,
+                metric_name=name,
+                statistic="Sum",
+                period=Duration.hours(1),
+            )
+
+        estimated_cost = cloudwatch.MathExpression(
+            expression=(
+                f"(input * {INPUT_USD_PER_MTOK} + output * {OUTPUT_USD_PER_MTOK}) / 1000000"
+            ),
+            using_metrics={
+                "input": token_metric("InputTokens"),
+                "output": token_metric("OutputTokens"),
+            },
+            label="Estimated Bedrock cost (USD / hour)",
+            period=Duration.hours(1),
+        )
+        cost_alarm = estimated_cost.create_alarm(
+            self,
+            "BedrockCostAlarm",
+            alarm_description=(
+                f"Estimated Bedrock cost reached {HOURLY_COST_ALARM_USD} USD in an hour"
+            ),
+            threshold=HOURLY_COST_ALARM_USD,
+            evaluation_periods=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+        cost_alarm.add_alarm_action(alarm_action)
+
+        # 5xx covers Lambda errors and the 502 returned when Bedrock fails.
+        server_errors = http_api.metric_server_error(
+            statistic="Sum", period=Duration.minutes(5)
+        )
+        server_error_alarm = server_errors.create_alarm(
+            self,
+            "ApiServerErrorAlarm",
+            alarm_description="The chat API returned 5xx responses",
+            threshold=1,
+            evaluation_periods=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+        )
+        server_error_alarm.add_alarm_action(alarm_action)
+
+        dashboard = cloudwatch.Dashboard(self, "Dashboard", dashboard_name="aws-chatbot")
+        dashboard.add_widgets(
+            cloudwatch.GraphWidget(
+                title="Estimated Bedrock cost (USD / hour)",
+                left=[estimated_cost],
+                left_annotations=[cost_alarm.to_annotation()],
+            ),
+            cloudwatch.GraphWidget(
+                title="Tokens (per hour)",
+                left=[token_metric("InputTokens"), token_metric("OutputTokens")],
+            ),
+            cloudwatch.GraphWidget(
+                title="API requests (per 5 minutes)",
+                left=[
+                    http_api.metric_count(statistic="Sum", period=Duration.minutes(5)),
+                    http_api.metric_client_error(statistic="Sum", period=Duration.minutes(5)),
+                    server_errors,
+                ],
+            ),
+            cloudwatch.GraphWidget(
+                title="Lambda duration (ms)",
+                left=[chat_fn.metric_duration(statistic="Average", period=Duration.minutes(5))],
+            ),
+        )
+
+        CfnOutput(self, "AlarmTopicArn", value=alarm_topic.topic_arn)
         CfnOutput(self, "SiteURL", value=f"https://{distribution.distribution_domain_name}")
         CfnOutput(self, "ApiURL", value=f"{http_api.api_endpoint}/chat")
         CfnOutput(self, "TableName", value=table.table_name)
