@@ -1,10 +1,10 @@
 import importlib
+import json
 import sys
 from pathlib import Path
 
 import boto3
 import pytest
-from botocore.stub import Stubber
 from moto import mock_aws
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lambda"))
@@ -43,9 +43,71 @@ def app(monkeypatch):
         yield importlib.import_module("app")
 
 
+class FakeBedrock:
+    """converse_stream の偽物。送られた引数を記録し、決めた断片を順に返す。"""
+
+    def __init__(self):
+        self.calls = []
+        self._chunks = []
+        self._usage = {"inputTokens": 12, "outputTokens": 34, "totalTokens": 46}
+        self._error = None
+        self._fail_after = None
+
+    def reply(self, *chunks):
+        self._chunks = list(chunks)
+
+    def fail(self, error, after_chunks=None):
+        """after_chunks を指定すると、その数の断片を返したあとで失敗する。"""
+        self._error = error
+        self._fail_after = after_chunks
+
+    def converse_stream(self, **kwargs):
+        self.calls.append(kwargs)
+        if self._error is not None and self._fail_after is None:
+            raise self._error
+        return {"stream": self._events()}
+
+    def _events(self):
+        yield {"messageStart": {"role": "assistant"}}
+        for n, chunk in enumerate(self._chunks):
+            if self._fail_after == n:
+                raise self._error
+            yield {"contentBlockDelta": {"delta": {"text": chunk}, "contentBlockIndex": 0}}
+        yield {"contentBlockStop": {"contentBlockIndex": 0}}
+        yield {"messageStop": {"stopReason": "end_turn"}}
+        yield {"metadata": {"usage": self._usage, "metrics": {"latencyMs": 1}}}
+
+
+class GoneException(Exception):
+    pass
+
+
+class FakeConnection:
+    """API Gateway の管理 API の偽物。WebSocket で送った内容を記録する。"""
+
+    class exceptions:
+        GoneException = GoneException
+
+    def __init__(self):
+        self.sent = []
+        self.gone_after = None
+
+    def post_to_connection(self, ConnectionId, Data):
+        if self.gone_after is not None and len(self.sent) >= self.gone_after:
+            raise GoneException()
+        assert ConnectionId == "conn-1"
+        self.sent.append(json.loads(Data))
+
+
 @pytest.fixture
-def bedrock(app):
-    """Bedrock の呼び出しを Stubber で差し替え、送った内容を検証する。"""
-    with Stubber(app.bedrock) as stubber:
-        yield stubber
-        stubber.assert_no_pending_responses()
+def bedrock(app, monkeypatch):
+    fake = FakeBedrock()
+    monkeypatch.setattr(app, "bedrock", fake)
+    return fake
+
+
+@pytest.fixture
+def connection(app, monkeypatch):
+    fake = FakeConnection()
+    monkeypatch.setattr(app, "_management_client", lambda request_context: fake)
+    return fake

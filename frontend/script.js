@@ -22,6 +22,60 @@ function appendMessage(role, text) {
   return el;
 }
 
+let socket = null;
+// the reply currently being streamed: { thinkingEl, replyEl }
+let pending = null;
+
+function finishReply() {
+  pending = null;
+  input.disabled = false;
+  input.focus();
+}
+
+function showError(message) {
+  if (!pending) return;
+  pending.thinkingEl.remove();
+  appendMessage("assistant", `エラー: ${message}`);
+  finishReply();
+}
+
+function handleServerMessage(event) {
+  if (!pending) return;
+  const data = JSON.parse(event.data);
+  if (data.type === "delta") {
+    if (!pending.replyEl) {
+      pending.thinkingEl.remove();
+      pending.replyEl = appendMessage("assistant", "");
+    }
+    pending.replyEl.textContent += data.text;
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  } else if (data.type === "done") {
+    finishReply();
+  } else if (data.type === "error") {
+    showError(data.error);
+  }
+}
+
+// Opens the WebSocket on first use, and again if it was closed (e.g. idle timeout).
+function getSocket() {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    return Promise.resolve(socket);
+  }
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(window.WS_URL);
+    ws.addEventListener("open", () => {
+      socket = ws;
+      resolve(ws);
+    });
+    ws.addEventListener("error", () => reject(new Error("サーバーに接続できませんでした")));
+    ws.addEventListener("message", handleServerMessage);
+    ws.addEventListener("close", () => {
+      if (socket === ws) socket = null;
+      showError("接続が切れました");
+    });
+  });
+}
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = input.value.trim();
@@ -31,27 +85,12 @@ form.addEventListener("submit", async (event) => {
   input.value = "";
   input.disabled = true;
 
-  const thinkingEl = appendMessage("assistant thinking", "...");
+  pending = { thinkingEl: appendMessage("assistant thinking", "..."), replyEl: null };
 
   try {
-    const res = await fetch(window.API_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: getSessionId(), message: text }),
-    });
-    const data = await res.json();
-    thinkingEl.remove();
-
-    if (!res.ok) {
-      appendMessage("assistant", `エラー: ${data.error || res.statusText}`);
-    } else {
-      appendMessage("assistant", data.reply);
-    }
+    const ws = await getSocket();
+    ws.send(JSON.stringify({ action: "sendMessage", session_id: getSessionId(), message: text }));
   } catch (err) {
-    thinkingEl.remove();
-    appendMessage("assistant", `エラー: ${err.message}`);
-  } finally {
-    input.disabled = false;
-    input.focus();
+    showError(err.message);
   }
 });

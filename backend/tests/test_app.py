@@ -2,38 +2,20 @@ import json
 import uuid
 
 from boto3.dynamodb.conditions import Key
-from botocore.stub import ANY
 
 SESSION_ID = "11111111-1111-1111-1111-111111111111"
 
 
-def _event(body, method="POST"):
+def _event(body, route="sendMessage"):
     return {
-        "requestContext": {"http": {"method": method}},
+        "requestContext": {
+            "routeKey": route,
+            "connectionId": "conn-1",
+            "domainName": "abc123.execute-api.ap-northeast-1.amazonaws.com",
+            "stage": "prod",
+        },
         "body": body if isinstance(body, str) else json.dumps(body),
     }
-
-
-def _converse_response(text):
-    return {
-        "output": {"message": {"role": "assistant", "content": [{"text": text}]}},
-        "stopReason": "end_turn",
-        "usage": {"inputTokens": 12, "outputTokens": 34, "totalTokens": 46},
-        "metrics": {"latencyMs": 1},
-    }
-
-
-def _expect_converse(bedrock, messages, reply="こんにちは！"):
-    bedrock.add_response(
-        "converse",
-        _converse_response(reply),
-        {
-            "modelId": "test-model",
-            "system": ANY,
-            "messages": messages,
-            "inferenceConfig": ANY,
-        },
-    )
 
 
 def _items(app, session_id):
@@ -49,57 +31,73 @@ def _assistant(text):
     return {"role": "assistant", "content": [{"text": text}]}
 
 
-def test_options_returns_cors_headers_without_calling_model(app, bedrock):
-    res = app.handler(_event("", method="OPTIONS"), None)
-
-    assert res["statusCode"] == 200
-    assert res["headers"]["Access-Control-Allow-Origin"] == "*"
+def _metric_logs(capsys):
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"_aws"' in line]
 
 
-def test_invalid_json_returns_400(app, bedrock):
-    res = app.handler(_event("{not json"), None)
+def test_connect_and_disconnect_are_accepted(app, bedrock, connection):
+    for route in ("$connect", "$disconnect"):
+        assert app.handler(_event(None, route=route), None) == {"statusCode": 200}
 
-    assert res["statusCode"] == 400
-    assert json.loads(res["body"]) == {"error": "invalid JSON body"}
-
-
-def test_blank_message_returns_400(app, bedrock):
-    res = app.handler(_event({"message": "   "}), None)
-
-    assert res["statusCode"] == 400
-    assert json.loads(res["body"]) == {"error": "message is required"}
+    assert bedrock.calls == []
+    assert connection.sent == []
 
 
-def test_too_long_message_returns_400_without_calling_model(app, bedrock):
-    res = app.handler(_event({"message": "あ" * (app.MAX_MESSAGE_CHARS + 1)}), None)
+def test_management_client_points_to_the_stage(app):
+    client = app._management_client(_event(None)["requestContext"])
 
-    assert res["statusCode"] == 400
-    assert json.loads(res["body"]) == {"error": "message must be at most 2000 characters"}
-
-
-def test_message_at_the_limit_is_accepted(app, bedrock):
-    message = "あ" * app.MAX_MESSAGE_CHARS
-    _expect_converse(bedrock, [_user(message)])
-
-    res = app.handler(_event({"message": message}), None)
-
-    assert res["statusCode"] == 200
+    assert client.meta.endpoint_url == "https://abc123.execute-api.ap-northeast-1.amazonaws.com/prod"
 
 
-def test_new_conversation_generates_session_id_and_saves_turn(app, bedrock, monkeypatch):
-    _expect_converse(bedrock, [_user("はじめまして")])
+def test_invalid_json_sends_error(app, bedrock, connection):
+    app.handler(_event("{not json"), None)
+
+    assert connection.sent == [{"type": "error", "error": "invalid JSON body"}]
+    assert bedrock.calls == []
+
+
+def test_blank_message_sends_error(app, bedrock, connection):
+    app.handler(_event({"message": "   "}), None)
+
+    assert connection.sent == [{"type": "error", "error": "message is required"}]
+    assert bedrock.calls == []
+
+
+def test_too_long_message_sends_error_without_calling_model(app, bedrock, connection):
+    app.handler(_event({"message": "あ" * (app.MAX_MESSAGE_CHARS + 1)}), None)
+
+    assert connection.sent == [{"type": "error", "error": "message must be at most 2000 characters"}]
+    assert bedrock.calls == []
+
+
+def test_message_at_the_limit_is_accepted(app, bedrock, connection):
+    bedrock.reply("はい")
+
+    app.handler(_event({"message": "あ" * app.MAX_MESSAGE_CHARS}), None)
+
+    assert connection.sent[-1]["type"] == "done"
+
+
+def test_streams_chunks_in_order_and_saves_turn(app, bedrock, connection, monkeypatch):
+    bedrock.reply("こんに", "ちは", "！")
     # user と assistant の保存が同じミリ秒に起きた場合を再現する
     now = 1_700_000_000.123
     monkeypatch.setattr(app.time, "time", lambda: now)
 
     res = app.handler(_event({"message": "  はじめまして  "}), None)
 
-    assert res["statusCode"] == 200
-    assert res["headers"]["Access-Control-Allow-Origin"] == "*"
-    body = json.loads(res["body"])
-    assert body["reply"] == "こんにちは！"
-    session_id = body["session_id"]
+    assert res == {"statusCode": 200}
+    assert connection.sent[:-1] == [
+        {"type": "delta", "text": "こんに"},
+        {"type": "delta", "text": "ちは"},
+        {"type": "delta", "text": "！"},
+    ]
+    done = connection.sent[-1]
+    assert done["type"] == "done"
+    session_id = done["session_id"]
     assert str(uuid.UUID(session_id)) == session_id
+    assert bedrock.calls[0]["modelId"] == "test-model"
+    assert bedrock.calls[0]["messages"] == [_user("はじめまして")]
 
     items = _items(app, session_id)
     assert [(i["role"], i["text"]) for i in items] == [
@@ -112,12 +110,24 @@ def test_new_conversation_generates_session_id_and_saves_turn(app, bedrock, monk
     assert {i["expire_at"] for i in items} == {int(now) + app.TTL_SECONDS}
 
 
-def _metric_logs(capsys):
-    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"_aws"' in line]
+def test_sends_only_latest_turns_in_order(app, bedrock, connection):
+    turns = app.HISTORY_TURNS + 2
+    for n in range(turns):
+        app.table.put_item(Item={"session_id": SESSION_ID, "timestamp": n * 10, "role": "user", "text": f"q{n}"})
+        app.table.put_item(Item={"session_id": SESSION_ID, "timestamp": n * 10 + 1, "role": "assistant", "text": f"a{n}"})
+    bedrock.reply("答え")
+
+    app.handler(_event({"session_id": SESSION_ID, "message": "次の質問"}), None)
+
+    history = []
+    for n in range(turns - app.HISTORY_TURNS, turns):
+        history += [_user(f"q{n}"), _assistant(f"a{n}")]
+    assert bedrock.calls[0]["messages"] == history + [_user("次の質問")]
+    assert connection.sent[-1] == {"type": "done", "session_id": SESSION_ID}
 
 
-def test_records_token_usage_as_metrics(app, bedrock, capsys):
-    _expect_converse(bedrock, [_user("こんにちは")])
+def test_records_token_usage_as_metrics(app, bedrock, connection, capsys):
+    bedrock.reply("こんにちは")
 
     app.handler(_event({"message": "こんにちは"}), None)
 
@@ -128,36 +138,38 @@ def test_records_token_usage_as_metrics(app, bedrock, capsys):
     assert (log["InputTokens"], log["OutputTokens"]) == (12, 34)
 
 
-def test_sends_only_latest_turns_in_order(app, bedrock):
-    turns = app.HISTORY_TURNS + 2
-    for n in range(turns):
-        app.table.put_item(Item={"session_id": SESSION_ID, "timestamp": n * 10, "role": "user", "text": f"q{n}"})
-        app.table.put_item(Item={"session_id": SESSION_ID, "timestamp": n * 10 + 1, "role": "assistant", "text": f"a{n}"})
-
-    history = []
-    for n in range(turns - app.HISTORY_TURNS, turns):
-        history += [_user(f"q{n}"), _assistant(f"a{n}")]
-    _expect_converse(bedrock, history + [_user("次の質問")])
-
-    res = app.handler(_event({"session_id": SESSION_ID, "message": "次の質問"}), None)
-
-    assert res["statusCode"] == 200
-    assert json.loads(res["body"])["session_id"] == SESSION_ID
-
-
-def test_model_failure_returns_502_and_saves_nothing(app, bedrock):
-    bedrock.add_client_error("converse", service_error_code="ThrottlingException", http_status_code=429)
+def test_model_failure_sends_error_and_saves_nothing(app, bedrock, connection, capsys):
+    bedrock.fail(RuntimeError("throttled"))
 
     res = app.handler(_event({"session_id": SESSION_ID, "message": "こんにちは"}), None)
 
-    assert res["statusCode"] == 502
-    assert json.loads(res["body"])["error"].startswith("model invocation failed")
+    assert res == {"statusCode": 200}
+    assert connection.sent == [{"type": "error", "error": "model invocation failed"}]
     assert _items(app, SESSION_ID) == []
+    [log] = _metric_logs(capsys)
+    assert log["ModelErrors"] == 1
 
 
-def test_model_failure_records_no_token_metrics(app, bedrock, capsys):
-    bedrock.add_client_error("converse", service_error_code="ThrottlingException", http_status_code=429)
+def test_failure_in_the_middle_of_stream_saves_nothing(app, bedrock, connection):
+    bedrock.reply("途中", "まで")
+    bedrock.fail(RuntimeError("stream broken"), after_chunks=1)
 
     app.handler(_event({"session_id": SESSION_ID, "message": "こんにちは"}), None)
 
+    assert connection.sent == [
+        {"type": "delta", "text": "途中"},
+        {"type": "error", "error": "model invocation failed"},
+    ]
+    assert _items(app, SESSION_ID) == []
+
+
+def test_client_gone_stops_streaming_quietly(app, bedrock, connection, capsys):
+    bedrock.reply("一", "二", "三")
+    connection.gone_after = 1
+
+    res = app.handler(_event({"session_id": SESSION_ID, "message": "こんにちは"}), None)
+
+    assert res == {"statusCode": 200}
+    assert connection.sent == [{"type": "delta", "text": "一"}]
+    assert _items(app, SESSION_ID) == []
     assert _metric_logs(capsys) == []

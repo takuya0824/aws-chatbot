@@ -73,7 +73,7 @@ class ChatbotStack(Stack):
         table.grant_read_write_data(chat_fn)
         chat_fn.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["bedrock:InvokeModel"],
+                actions=["bedrock:InvokeModelWithResponseStream"],
                 resources=[
                     # the inference profile itself, plus every foundation-model
                     # resource it may route the request to (JP geo: Tokyo/Osaka)
@@ -98,33 +98,36 @@ class ChatbotStack(Stack):
             )
         )
 
-        # --- API Gateway (HTTP API — cheaper than REST API) ---
-        http_api = apigwv2.HttpApi(
+        # --- API Gateway (WebSocket API) ---
+        # Replies are streamed: the Lambda pushes each chunk from Bedrock to the
+        # browser over the WebSocket. Python Lambdas cannot stream an HTTP
+        # response natively, so a WebSocket is used instead of an HTTP API.
+        def lambda_integration(name: str):
+            return apigwv2_integrations.WebSocketLambdaIntegration(name, chat_fn)
+
+        ws_api = apigwv2.WebSocketApi(
             self,
             "ChatApi",
-            cors_preflight=apigwv2.CorsPreflightOptions(
-                allow_origins=["*"],
-                allow_methods=[
-                    apigwv2.CorsHttpMethod.POST,
-                    apigwv2.CorsHttpMethod.OPTIONS,
-                ],
-                allow_headers=["content-type"],
+            connect_route_options=apigwv2.WebSocketRouteOptions(
+                integration=lambda_integration("ConnectIntegration")
+            ),
+            disconnect_route_options=apigwv2.WebSocketRouteOptions(
+                integration=lambda_integration("DisconnectIntegration")
             ),
         )
-        http_api.add_routes(
-            path="/chat",
-            methods=[apigwv2.HttpMethod.POST],
-            integration=apigwv2_integrations.HttpLambdaIntegration(
-                "ChatIntegration", chat_fn
-            ),
+        ws_api.add_route(
+            "sendMessage", integration=lambda_integration("SendMessageIntegration")
         )
-
-        # No auth on this API — throttle the default stage to bound cost.
-        cfn_stage = http_api.default_stage.node.default_child
-        cfn_stage.default_route_settings = apigwv2.CfnStage.RouteSettingsProperty(
-            throttling_burst_limit=20,
-            throttling_rate_limit=10,
+        # No auth on this API — throttle the stage to bound cost.
+        ws_stage = apigwv2.WebSocketStage(
+            self,
+            "ChatStage",
+            web_socket_api=ws_api,
+            stage_name="prod",
+            auto_deploy=True,
+            throttle=apigwv2.ThrottleSettings(rate_limit=10, burst_limit=20),
         )
+        ws_stage.grant_management_api_access(chat_fn)
 
         # --- S3 + CloudFront: static frontend ---
         site_bucket = s3.Bucket(
@@ -147,7 +150,7 @@ class ChatbotStack(Stack):
         )
 
         # Deploy the frontend assets plus a generated config.js carrying the
-        # deploy-time API URL (unknown until the HttpApi is created above).
+        # deploy-time WebSocket URL (unknown until the stage is created above).
         s3_deployment.BucketDeployment(
             self,
             "FrontendDeployment",
@@ -155,7 +158,7 @@ class ChatbotStack(Stack):
                 s3_deployment.Source.asset("../frontend"),
                 s3_deployment.Source.data(
                     "config.js",
-                    f"window.API_URL = '{http_api.api_endpoint}/chat';",
+                    f"window.WS_URL = '{ws_stage.url}';",
                 ),
             ],
             destination_bucket=site_bucket,
@@ -201,20 +204,34 @@ class ChatbotStack(Stack):
         )
         cost_alarm.add_alarm_action(alarm_action)
 
-        # 5xx covers Lambda errors and the 502 returned when Bedrock fails.
-        server_errors = http_api.metric_server_error(
-            statistic="Sum", period=Duration.minutes(5)
+        # Bedrock failures are answered over the WebSocket (no Lambda error),
+        # so the Lambda reports them as ModelErrors; add unhandled Lambda errors.
+        chat_errors = cloudwatch.MathExpression(
+            expression="FILL(lambdaErrors, 0) + FILL(modelErrors, 0)",
+            using_metrics={
+                "lambdaErrors": chat_fn.metric_errors(
+                    statistic="Sum", period=Duration.minutes(5)
+                ),
+                "modelErrors": cloudwatch.Metric(
+                    namespace=METRICS_NAMESPACE,
+                    metric_name="ModelErrors",
+                    statistic="Sum",
+                    period=Duration.minutes(5),
+                ),
+            },
+            label="Chat errors (Lambda + Bedrock)",
+            period=Duration.minutes(5),
         )
-        server_error_alarm = server_errors.create_alarm(
+        chat_error_alarm = chat_errors.create_alarm(
             self,
-            "ApiServerErrorAlarm",
-            alarm_description="The chat API returned 5xx responses",
+            "ChatErrorAlarm",
+            alarm_description="The Lambda failed or Bedrock could not answer",
             threshold=1,
             evaluation_periods=1,
             comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
             treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
         )
-        server_error_alarm.add_alarm_action(alarm_action)
+        chat_error_alarm.add_alarm_action(alarm_action)
 
         dashboard = cloudwatch.Dashboard(self, "Dashboard", dashboard_name="aws-chatbot")
         dashboard.add_widgets(
@@ -228,12 +245,12 @@ class ChatbotStack(Stack):
                 left=[token_metric("InputTokens"), token_metric("OutputTokens")],
             ),
             cloudwatch.GraphWidget(
-                title="API requests (per 5 minutes)",
+                title="WebSocket (per 5 minutes)",
                 left=[
-                    http_api.metric_count(statistic="Sum", period=Duration.minutes(5)),
-                    http_api.metric_client_error(statistic="Sum", period=Duration.minutes(5)),
-                    server_errors,
-                ],
+                    ws_stage.metric(name, statistic="Sum", period=Duration.minutes(5))
+                    for name in ("ConnectCount", "MessageCount", "ClientError")
+                ]
+                + [chat_errors],
             ),
             cloudwatch.GraphWidget(
                 title="Lambda duration (ms)",
@@ -243,5 +260,5 @@ class ChatbotStack(Stack):
 
         CfnOutput(self, "AlarmTopicArn", value=alarm_topic.topic_arn)
         CfnOutput(self, "SiteURL", value=f"https://{distribution.distribution_domain_name}")
-        CfnOutput(self, "ApiURL", value=f"{http_api.api_endpoint}/chat")
+        CfnOutput(self, "WebSocketURL", value=ws_stage.url)
         CfnOutput(self, "TableName", value=table.table_name)
