@@ -1,8 +1,16 @@
 name: Deploy
 
 # PR では backend/・infra/・frontend/ を変えたときだけテストと CDK の合成（cdk synth）を行う。
-# リリース PR（develop → main）は develop への PR で確認済みなので実行しない
+# リリース PR（develop → main）は develop への PR で確認済みなので実行しない。
+# main への push ではテストのあとに cdk deploy する。変数 AWS_DEPLOY_ROLE_ARN がないときはデプロイをスキップする
 on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "infra/**"
+      - "frontend/**"
+      - ".github/workflows/deploy.yml"
   pull_request:
     branches: [main, develop]
     paths:
@@ -10,6 +18,7 @@ on:
       - "infra/**"
       - "frontend/**"
       - ".github/workflows/deploy.yml"
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -50,3 +59,55 @@ jobs:
       # CLI は aws-cdk-lib より古いと合成結果を読めないため、最新を使う
       - run: npx --yes aws-cdk@latest synth --quiet
         working-directory: ./infra
+
+  deploy:
+    needs: test
+    # PR（ref が refs/pull/...）と main 以外での手動実行では、テストだけ行いデプロイしない
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    # リポジトリは公開していて、ログは誰でも読める。アカウント ID は変数 AWS_DEPLOY_ROLE_ARN やスタックの ARN に含まれ、
+    # 変数はログで伏せられない。ID を Secret にも登録して参照すると、ログのどこに出ても *** に置き換わる（値は使わない）
+    env:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+    steps:
+      - name: Secret の AWS_ACCOUNT_ID が登録されているか確かめる
+        run: |
+          if [ -z "$AWS_ACCOUNT_ID" ]; then
+            echo "::error::Secret の AWS_ACCOUNT_ID が未登録です。ログにアカウント ID が出るので、登録してから実行してください（README の「GitHub Actions の変数と Secret の設定」）"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: infra/requirements.txt
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - run: pip install -r requirements.txt
+        working-directory: ./infra
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-northeast-1
+
+      # API は認証なしで Bedrock を呼べるので、cdk deploy が表示する SiteURL・ApiURL をログに残さない。
+      # 出力はファイルに書き、失敗したときだけ、URL を含む行を除いて表示する
+      - name: cdk deploy
+        working-directory: ./infra
+        run: |
+          if npx --yes aws-cdk@latest deploy AwsChatbotStack --require-approval never > "$RUNNER_TEMP/cdk-deploy.log" 2>&1; then
+            echo "AwsChatbotStack をデプロイしました"
+          else
+            grep -v "https://" "$RUNNER_TEMP/cdk-deploy.log"
+            exit 1
+          fi
