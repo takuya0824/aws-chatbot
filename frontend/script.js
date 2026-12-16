@@ -12,14 +12,30 @@ function getSessionId() {
 const messagesEl = document.getElementById("messages");
 const form = document.getElementById("chat-form");
 const input = document.getElementById("chat-input");
+const sendButton = document.getElementById("send-button");
+const welcomeEl = document.getElementById("welcome");
 
 function appendMessage(role, text) {
+  welcomeEl.hidden = true;
   const el = document.createElement("div");
   el.className = `message ${role}`;
   el.textContent = text;
   messagesEl.appendChild(el);
   messagesEl.scrollTop = messagesEl.scrollHeight;
   return el;
+}
+
+// three dots that blink while the reply is on its way
+function appendThinking() {
+  const el = appendMessage("assistant thinking", "");
+  for (let i = 0; i < 3; i++) el.appendChild(document.createElement("span"));
+  return el;
+}
+
+// grow the input with its text, up to the max-height in style.css
+function resizeInput() {
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight}px`;
 }
 
 let socket = null;
@@ -38,13 +54,14 @@ function finishReply() {
   clearTimeout(replyTimer);
   pending = null;
   input.disabled = false;
+  sendButton.disabled = false;
   input.focus();
 }
 
 function showError(message) {
   if (!pending) return;
   pending.thinkingEl.remove();
-  appendMessage("assistant", `エラー: ${message}`);
+  appendMessage("assistant error", `エラー: ${message}`);
   finishReply();
 }
 
@@ -64,7 +81,7 @@ function handleServerMessage(event) {
     pending.thinkingEl.remove();
     appendMessage("status", data.text);
     pending.replyEl = null;
-    pending.thinkingEl = appendMessage("assistant thinking", "...");
+    pending.thinkingEl = appendThinking();
   } else if (data.type === "done") {
     pending.thinkingEl.remove();
     finishReply();
@@ -100,9 +117,11 @@ form.addEventListener("submit", async (event) => {
 
   appendMessage("user", text);
   input.value = "";
+  resizeInput();
   input.disabled = true;
+  sendButton.disabled = true;
 
-  pending = { thinkingEl: appendMessage("assistant thinking", "..."), replyEl: null };
+  pending = { thinkingEl: appendThinking(), replyEl: null };
 
   try {
     const ws = await getSocket();
@@ -112,3 +131,20 @@ form.addEventListener("submit", async (event) => {
     showError(err.message);
   }
 });
+
+input.addEventListener("input", resizeInput);
+
+// Enter sends, Shift + Enter adds a line (not while converting Japanese input)
+input.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    form.requestSubmit();
+  }
+});
+
+for (const button of document.querySelectorAll(".suggestion")) {
+  button.addEventListener("click", () => {
+    input.value = button.textContent;
+    form.requestSubmit();
+  });
+}

@@ -9,20 +9,40 @@
 <body>
   <div class="chat-container">
     <header>
-      <h1>AWS Bedrock Chatbot</h1>
-      <p class="subtitle">Powered by Claude (Amazon Bedrock)</p>
+      <div class="brand-mark" aria-hidden="true">B</div>
+      <div>
+        <h1>AWS Bedrock Chatbot</h1>
+        <p class="subtitle">わからないことを、気軽にどうぞ</p>
+      </div>
     </header>
-    <div id="messages" class="messages"></div>
+
+    <main id="messages" class="messages">
+      <section id="welcome" class="welcome">
+        <h2>こんにちは。何をお手伝いしましょう？</h2>
+        <p>最新の話題は Web で調べてからお答えします。</p>
+        <div class="suggestions">
+          <button type="button" class="suggestion">今日の主なニュースを教えて</button>
+          <button type="button" class="suggestion">AWS Lambda の特徴を 3 つ教えて</button>
+          <button type="button" class="suggestion">週末に作れる簡単な夕飯の献立を考えて</button>
+        </div>
+      </section>
+    </main>
+
     <form id="chat-form">
-      <input
-        id="chat-input"
-        type="text"
-        placeholder="メッセージを入力..."
-        autocomplete="off"
-        maxlength="2000"
-        required
-      />
-      <button type="submit">送信</button>
+      <div class="composer">
+        <textarea
+          id="chat-input"
+          rows="1"
+          placeholder="メッセージを入力（Shift + Enter で改行）"
+          maxlength="2000"
+          required
+        ></textarea>
+        <button type="submit" id="send-button" aria-label="送信">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
     </form>
   </div>
 
