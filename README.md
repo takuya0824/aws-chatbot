@@ -5,6 +5,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 ## 主な機能
 
 - ブラウザのチャット画面から Claude Haiku 4.5 と会話する。返事は生成された分から WebSocket で少しずつ表示する（Bedrock ConverseStream API）
+- 最新の情報が必要な質問では、Claude が自分で判断して Web を検索し（[Tavily](https://tavily.com) を tool use で呼ぶ）、結果と出典の URL を踏まえて答える。検索は 1 回のメッセージで 3 回まで
 - 会話履歴を DynamoDB に保存し、直近 10 往復を踏まえて応答する（履歴は TTL で 1 日後に自動削除）
 - セッション ID をブラウザの localStorage に保持し、再訪時も同じ会話を続ける
 - 認証なしで公開するため、API Gateway のスロットリング（10 req/s, burst 20）とメッセージの長さの上限（2,000 文字）で料金の急増を抑える
@@ -20,6 +21,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 | LLM | Amazon Bedrock（ConverseStream API、JP クロスリージョン推論プロファイル） | Claude Haiku 4.5 |
 | データベース | Amazon DynamoDB（オンデマンド課金 + TTL） | - |
 | API | Amazon API Gateway（WebSocket API） | - |
+| Web 検索 | Tavily Search API（キーは AWS Systems Manager Parameter Store の SecureString） | - |
 | ホスティング | Amazon S3 + CloudFront（OAC） | - |
 | 監視 | Amazon CloudWatch（埋め込みメトリクス形式・アラーム・ダッシュボード）+ Amazon SNS | - |
 | IaC | AWS CDK（Python） | aws-cdk-lib 2.170 以上 |
@@ -152,7 +154,13 @@ aws sns subscribe --protocol email --notification-endpoint <your-email> \
 | `BedrockCostAlarm` | 1 時間に使ったトークン数から計算した Bedrock の推定料金が 1 USD 以上（Claude Haiku 4.5 の定価、入力 1 USD・出力 5 USD / 100 万トークンで計算） |
 | `ChatErrorAlarm` | 5 分間に 1 回でも、Lambda がエラーで終わった、または Bedrock の呼び出しに失敗した（Lambda が `ModelErrors` として記録） |
 
-CloudWatch のダッシュボード `aws-chatbot` で、推定料金・トークン数・WebSocket の接続数とメッセージ数・エラー数・Lambda の実行時間を見られます。
+CloudWatch のダッシュボード `aws-chatbot` で、推定料金・トークン数・Web 検索の回数・WebSocket の接続数とメッセージ数・エラー数・Lambda の実行時間を見られます。
+
+Web 検索を使うには、[Tavily](https://tavily.com) でアカウントを作って API キーを発行し、Parameter Store に保存します（無料プランは月 1,000 回まで。キーはリポジトリに置きません）。キーがなければ検索せずに答えます。保存したキーは、次のメッセージから使われます。
+
+```bash
+aws ssm put-parameter --name /bedrock-chatbot/tavily-api-key --type SecureString --value '<APIキー>'
+```
 
 フロントエンドはS3+CloudFrontへの`BucketDeployment`でCDKが自動的にアップロードするため、
 別途ビルド・デプロイコマンドを実行する必要はありません（`config.js`に`WebSocketURL`がデプロイ時に自動注入されます）。
@@ -183,7 +191,7 @@ npx --yes wscat -c "<WebSocketURLの値>"
 > {"action": "sendMessage", "session_id": "<上で返ってきたsession_id>", "message": "さっき何て自己紹介した？"}
 ```
 
-エラーのときは `{"type": "error", "error": "..."}` が届きます。
+Web 検索をしたときは、その間に `{"type": "status", "text": "「...」を検索しています"}` が届きます。エラーのときは `{"type": "error", "error": "..."}` が届きます。
 
 ### 4. GitHub Actions の変数と Secret の設定（自動デプロイを使う場合）
 
@@ -235,12 +243,15 @@ pytest
 確かめていること:
 
 - メッセージが空・2,000 文字を超える・JSON が壊れているときはエラーを送り、Bedrock を呼ばない
-- Bedrock の返事の断片を、届いた順に WebSocket で送り、最後に `done` を送る
+- Bedrock の返事の断片を、届いた順に WebSocket で送り、最後に `done` を送る（最初の断片はすぐ送り、そのあとは 0.2 秒ごとにまとめて送る）
 - `session_id` がなければ UUID を作って返し、user と assistant の発言を同じミリ秒でも順番どおりに保存する（TTL は 1 日後）
 - 履歴は新しい 10 往復分だけを、古い順に Bedrock へ渡す
 - Bedrock の呼び出しが（途中でも）失敗したらエラーを送り、履歴には何も保存せず、`ModelErrors` を記録する
 - 返事の途中でブラウザが切断したら、そこで止めて何も保存しない（エラーとして数えない）
-- 使ったトークン数を CloudWatch の埋め込みメトリクス形式でログに書く
+- 使ったトークン数と Web 検索の回数を CloudWatch の埋め込みメトリクス形式でログに書く
+- Tavily のキーがあるときだけ検索の道具を渡し、Claude が検索を求めたら検索して結果を返し、返事を続ける（検索中は `status` を送る）。検索は 3 回まで、失敗したらそのことを Claude に伝える
+- システムプロンプトに今日の日付（日本時間）を入れる
+- キーは Parameter Store から読み、見つかったら Lambda のコンテナの中で使い回す（なければ次のメッセージでまた読む）
 
 ### インフラ（CDK）
 
@@ -257,6 +268,7 @@ pytest
 - `bedrock:InvokeModelWithResponseStream` の権限が、推論プロファイルと東京・大阪のモデルだけに絞られている
 - WebSocket API に接続・切断・`sendMessage` の経路があり、流量制限（10 req/s、burst 20）がかかっている
 - Lambda に、WebSocket で返事を送る権限と、Bedrock をストリーミングで呼ぶ権限がある
+- Lambda が読めるパラメータは、Tavily のキーの `/bedrock-chatbot/tavily-api-key` だけ
 - DynamoDB の TTL が有効で、S3 バケットが非公開になっている
 - すべての Lambda のロググループをスタックで作り、保存期間が 1 週間で、`cdk destroy` で消える
 - 推定料金とエラー（Lambda のエラー + `ModelErrors`）のアラームが SNS トピックに通知し、トピックの購読はコードに含まれていない

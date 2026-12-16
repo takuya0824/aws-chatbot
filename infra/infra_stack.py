@@ -35,6 +35,10 @@ INPUT_USD_PER_MTOK = 1.0
 OUTPUT_USD_PER_MTOK = 5.0
 # Alarm when the estimated Bedrock cost within one hour reaches this amount.
 HOURLY_COST_ALARM_USD = 1.0
+# SecureString parameter holding the Tavily API key. It is created by hand (the
+# key stays out of the repository); web search is off while it does not exist.
+# The name must not start with "aws" or "ssm" (reserved by Parameter Store).
+TAVILY_API_KEY_PARAMETER = "/bedrock-chatbot/tavily-api-key"
 
 
 class ChatbotStack(Stack):
@@ -85,17 +89,28 @@ class ChatbotStack(Stack):
             runtime=_lambda.Runtime.PYTHON_3_12,
             handler="app.handler",
             code=_lambda.Code.from_asset("../backend/lambda"),
-            timeout=Duration.seconds(30),
+            # a reply with web searches makes several model calls
+            timeout=Duration.seconds(60),
             memory_size=256,
             log_group=log_group("ChatFunctionLogs"),
             environment={
                 "TABLE_NAME": table.table_name,
                 "MODEL_ID": INFERENCE_PROFILE_ID,
                 "METRICS_NAMESPACE": METRICS_NAMESPACE,
+                "TAVILY_API_KEY_PARAMETER": TAVILY_API_KEY_PARAMETER,
             },
         )
         table.grant_read_write_data(chat_fn)
         chat_fn.add_to_role_policy(deny_create_log_group)
+        # Decrypting with the AWS managed key (aws/ssm) needs no KMS permission.
+        chat_fn.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["ssm:GetParameter"],
+                resources=[
+                    f"arn:aws:ssm:{self.region}:{self.account}:parameter{TAVILY_API_KEY_PARAMETER}"
+                ],
+            )
+        )
         chat_fn.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["bedrock:InvokeModelWithResponseStream"],
@@ -296,6 +311,7 @@ class ChatbotStack(Stack):
             cloudwatch.GraphWidget(
                 title="Tokens (per hour)",
                 left=[token_metric("InputTokens"), token_metric("OutputTokens")],
+                right=[token_metric("WebSearches")],
             ),
             cloudwatch.GraphWidget(
                 title="WebSocket (per 5 minutes)",
