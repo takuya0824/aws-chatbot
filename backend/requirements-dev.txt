@@ -1,0 +1,4 @@
+# テスト用（Lambda の実行環境には boto3 が入っているため、本番の依存はない）
+boto3>=1.34
+moto[dynamodb]>=5.0
+pytest>=8.0

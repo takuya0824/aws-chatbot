@@ -4,6 +4,8 @@ infra/cdk.context.json
 
 # Python
 infra/.venv/
+backend/.venv/
+.pytest_cache/
 __pycache__/
 *.pyc
 
