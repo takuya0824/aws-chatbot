@@ -36,13 +36,17 @@ aws-chatbot/
 │   ├── script.js           # チャットの送受信・セッション ID の管理
 │   └── style.css
 ├── backend/
-│   └── lambda/
-│       └── app.py          # Bedrock Converse API の呼び出し + DynamoDB の履歴の読み書き
+│   ├── lambda/
+│   │   └── app.py          # Bedrock Converse API の呼び出し + DynamoDB の履歴の読み書き
+│   ├── tests/              # Lambda のテスト（pytest。DynamoDB は moto、Bedrock は Stubber で差し替え）
+│   └── requirements-dev.txt
 ├── infra/                  # AWS CDK（Python）
 │   ├── app.py              # CDK アプリのエントリポイント（リージョンの指定など）
 │   ├── infra_stack.py      # DynamoDB / Lambda / API Gateway / S3 / CloudFront の定義
+│   ├── tests/              # スタックのテスト（CDK の assertions）
 │   ├── cdk.json
-│   └── requirements.txt
+│   ├── requirements.txt
+│   └── requirements-dev.txt
 ├── docs/images/            # README の画像（アーキテクチャ構成図）
 └── LICENSE                 # MIT License
 ```
@@ -155,6 +159,45 @@ curl -s -X POST "<ApiURLの値>" \
   -H "Content-Type: application/json" \
   -d '{"session_id": "<上で返ってきたsession_id>", "message": "さっき何て自己紹介した？"}'
 ```
+
+## テスト
+
+AWS にはつながずに、手元だけで動きます。
+
+### Lambda
+
+DynamoDB は [moto](https://github.com/getmoto/moto)、Bedrock は botocore の `Stubber` で差し替えています。
+
+```bash
+cd backend
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest
+```
+
+確かめていること:
+
+- メッセージが空・JSON が壊れているときは 400 を返す
+- `session_id` がなければ UUID を作って返し、user と assistant の発言を同じミリ秒でも順番どおりに保存する（TTL は 1 日後）
+- 履歴は新しい 10 往復分だけを、古い順に Bedrock へ渡す
+- Bedrock の呼び出しに失敗したら 502 を返し、履歴には何も保存しない
+
+### インフラ（CDK）
+
+```bash
+cd infra
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest
+```
+
+確かめていること:
+
+- Lambda に JP の推論プロファイルの ID を渡している
+- `bedrock:InvokeModel` の権限が、推論プロファイルと東京・大阪のモデルだけに絞られている
+- API に流量制限（10 req/s、burst 20）がかかっている
+- DynamoDB の TTL が有効で、S3 バケットが非公開になっている
 
 ## ライセンス
 
