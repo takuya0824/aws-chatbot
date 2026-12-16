@@ -132,6 +132,104 @@ header h1 {
   border-bottom-left-radius: 4px;
 }
 
+/* a reply rendered from Markdown: the HTML sets the line breaks */
+.message.reply {
+  white-space: normal;
+}
+
+.reply > :first-child {
+  margin-top: 0;
+}
+
+.reply > :last-child {
+  margin-bottom: 0;
+}
+
+.reply p,
+.reply ul,
+.reply ol,
+.reply pre,
+.reply table,
+.reply blockquote {
+  margin: 0 0 0.75em;
+}
+
+.reply ul,
+.reply ol {
+  padding-left: 1.4em;
+}
+
+.reply li + li {
+  margin-top: 0.2em;
+}
+
+.reply h1,
+.reply h2,
+.reply h3,
+.reply h4 {
+  margin: 1em 0 0.4em;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.reply a {
+  color: var(--accent);
+  text-underline-offset: 2px;
+}
+
+.reply code {
+  padding: 0.1em 0.35em;
+  border-radius: 5px;
+  background: #ece6da;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+}
+
+.reply pre {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #2b2a27;
+  color: #f4f1ea;
+  overflow-x: auto;
+  line-height: 1.5;
+}
+
+.reply pre code {
+  padding: 0;
+  background: none;
+  color: inherit;
+}
+
+.reply table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+
+.reply th,
+.reply td {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+
+.reply th {
+  background: #efe9dd;
+}
+
+.reply blockquote {
+  padding-left: 12px;
+  border-left: 3px solid var(--line);
+  color: var(--muted);
+}
+
+.reply hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 1em 0;
+}
+
 .message.error {
   color: var(--error);
   background: #fbefec;
