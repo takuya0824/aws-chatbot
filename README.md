@@ -5,6 +5,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 ## 主な機能
 
 - ブラウザのチャット画面から Claude Haiku 4.5 と会話する。返事は生成された分から WebSocket で少しずつ表示する（Bedrock ConverseStream API）
+- 返事の Markdown（見出し・箇条書き・表・コードなど）を整形して表示する。HTML は無害化し、画像は読み込まない
 - 最新の情報が必要な質問では、Claude が自分で判断して Web を検索し（[Tavily](https://tavily.com) を tool use で呼ぶ）、結果と出典の URL を踏まえて答える。検索は 1 回のメッセージで 3 回まで
 - 会話履歴を DynamoDB に保存し、直近 10 往復を踏まえて応答する（履歴は TTL で 1 日後に自動削除）
 - セッション ID をブラウザの localStorage に保持し、再訪時も同じ会話を続ける
@@ -20,7 +21,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 
 | レイヤー | 技術 | バージョン |
 |---|---|---|
-| フロントエンド | HTML / CSS / Vanilla JavaScript（ビルド不要） | - |
+| フロントエンド | HTML / CSS / Vanilla JavaScript（ビルド不要）。Markdown の表示に marked と DOMPurify（`frontend/vendor/` に同梱） | marked 18.4.2 / DOMPurify 3.5.1 |
 | バックエンド | Python（AWS Lambda） | Python 3.12 |
 | LLM | Amazon Bedrock（ConverseStream API、JP クロスリージョン推論プロファイル） | Claude Haiku 4.5 |
 | データベース | Amazon DynamoDB（オンデマンド課金 + TTL） | - |
@@ -41,8 +42,9 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 aws-chatbot/
 ├── frontend/               # 静的チャット UI（ビルド不要。config.js はデプロイ時に CDK が生成）
 │   ├── index.html
-│   ├── script.js           # チャットの送受信・セッション ID の管理
-│   └── style.css
+│   ├── script.js           # チャットの送受信・セッション ID の管理・返事の Markdown の表示
+│   ├── style.css
+│   └── vendor/             # marked・DOMPurify とそのライセンス（npm の配布物をそのまま置いている）
 ├── backend/
 │   ├── lambda/
 │   │   └── app.py          # Bedrock の返事を WebSocket で流す + DynamoDB の履歴の読み書き

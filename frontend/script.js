@@ -25,6 +25,22 @@ function appendMessage(role, text) {
   return el;
 }
 
+// Replies are Markdown. They can carry HTML from web search results, so the
+// HTML that marked makes is sanitized before it goes into the page. Images are
+// dropped: loading one would send a request to any URL the reply names.
+function renderReply(el, markdown) {
+  const html = marked.parse(markdown, { breaks: true });
+  el.innerHTML = DOMPurify.sanitize(html, { FORBID_TAGS: ["img"] });
+}
+
+// links in replies open in a new tab
+DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+  if (node.tagName === "A") {
+    node.setAttribute("target", "_blank");
+    node.setAttribute("rel", "noopener noreferrer");
+  }
+});
+
 // three dots that blink while the reply is on its way
 function appendThinking() {
   const el = appendMessage("assistant thinking", "");
@@ -39,7 +55,7 @@ function resizeInput() {
 }
 
 let socket = null;
-// the reply currently being streamed: { thinkingEl, replyEl }
+// the reply currently being streamed: { thinkingEl, replyEl, replyText }
 let pending = null;
 // give up if the server sends nothing for this long (e.g. the Lambda timed out)
 const REPLY_TIMEOUT_MS = 60000;
@@ -72,9 +88,11 @@ function handleServerMessage(event) {
   if (data.type === "delta") {
     if (!pending.replyEl) {
       pending.thinkingEl.remove();
-      pending.replyEl = appendMessage("assistant", "");
+      pending.replyEl = appendMessage("assistant reply", "");
+      pending.replyText = "";
     }
-    pending.replyEl.textContent += data.text;
+    pending.replyText += data.text;
+    renderReply(pending.replyEl, pending.replyText);
     messagesEl.scrollTop = messagesEl.scrollHeight;
   } else if (data.type === "status") {
     // e.g. a web search: show it, then continue the reply in a new bubble below
@@ -121,7 +139,7 @@ form.addEventListener("submit", async (event) => {
   input.disabled = true;
   sendButton.disabled = true;
 
-  pending = { thinkingEl: appendThinking(), replyEl: null };
+  pending = { thinkingEl: appendThinking(), replyEl: null, replyText: "" };
 
   try {
     const ws = await getSocket();
