@@ -188,3 +188,36 @@ def test_chat_error_alarm_counts_lambda_and_model_errors(template):
 def test_alarm_topic_has_no_subscription_in_code(template):
     template.resource_count_is("AWS::SNS::Topic", 1)
     template.resource_count_is("AWS::SNS::Subscription", 0)
+
+
+def test_every_lambda_logs_to_a_log_group_deleted_with_the_stack(template):
+    log_groups = template.find_resources("AWS::Logs::LogGroup")
+    for group in log_groups.values():
+        assert group["DeletionPolicy"] == "Delete"
+        assert group["Properties"]["RetentionInDays"] == 7
+
+    # a log group named /aws/lambda/<function> counts for that function
+    named_after = {
+        group["Properties"]["LogGroupName"]["Fn::Join"][1][1]["Ref"]
+        for group in log_groups.values()
+        if "LogGroupName" in group["Properties"]
+    }
+    for function_id, function in template.find_resources("AWS::Lambda::Function").items():
+        configured = function["Properties"].get("LoggingConfig", {}).get("LogGroup", {}).get("Ref")
+        assert configured in log_groups or function_id in named_after, function_id
+
+
+def test_no_lambda_can_recreate_its_log_group(template):
+    deny = {"Action": "logs:CreateLogGroup", "Effect": "Deny", "Resource": "*"}
+
+    def statements(role_id, role):
+        found = [s for p in role["Properties"].get("Policies", []) for s in p["PolicyDocument"]["Statement"]]
+        for policy in template.find_resources("AWS::IAM::Policy").values():
+            if {"Ref": role_id} in policy["Properties"]["Roles"]:
+                found += policy["Properties"]["PolicyDocument"]["Statement"]
+        return found
+
+    roles = template.find_resources("AWS::IAM::Role")
+    for function_id, function in template.find_resources("AWS::Lambda::Function").items():
+        role_id = function["Properties"]["Role"]["Fn::GetAtt"][0]
+        assert deny in statements(role_id, roles[role_id]), function_id

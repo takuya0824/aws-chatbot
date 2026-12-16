@@ -12,6 +12,7 @@ from aws_cdk import (
     aws_dynamodb as dynamodb,
     aws_iam as iam,
     aws_lambda as _lambda,
+    aws_logs as logs,
     aws_s3 as s3,
     aws_s3_deployment as s3_deployment,
     aws_sns as sns,
@@ -40,6 +41,28 @@ class ChatbotStack(Stack):
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
+        # Lambda creates its log group on first run unless one is given, and such
+        # a log group outlives `cdk destroy`. Create every log group here so that
+        # it is deleted with the stack and keeps logs only for a week.
+        def log_group(construct_id: str, **props) -> logs.LogGroup:
+            return logs.LogGroup(
+                self,
+                construct_id,
+                retention=logs.RetentionDays.ONE_WEEK,
+                removal_policy=RemovalPolicy.DESTROY,
+                **props,
+            )
+
+        # A Lambda that still writes logs after `cdk destroy` has deleted its log
+        # group (a custom resource reports success to CloudFormation, then logs a
+        # few last lines) would create the group again. The groups above always
+        # exist before the functions run, so the functions never need to create one.
+        deny_create_log_group = iam.PolicyStatement(
+            effect=iam.Effect.DENY,
+            actions=["logs:CreateLogGroup"],
+            resources=["*"],
+        )
+
         # --- DynamoDB: conversation history (pay-per-request, auto-expiring) ---
         table = dynamodb.Table(
             self,
@@ -64,6 +87,7 @@ class ChatbotStack(Stack):
             code=_lambda.Code.from_asset("../backend/lambda"),
             timeout=Duration.seconds(30),
             memory_size=256,
+            log_group=log_group("ChatFunctionLogs"),
             environment={
                 "TABLE_NAME": table.table_name,
                 "MODEL_ID": INFERENCE_PROFILE_ID,
@@ -71,6 +95,7 @@ class ChatbotStack(Stack):
             },
         )
         table.grant_read_write_data(chat_fn)
+        chat_fn.add_to_role_policy(deny_create_log_group)
         chat_fn.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["bedrock:InvokeModelWithResponseStream"],
@@ -137,6 +162,32 @@ class ChatbotStack(Stack):
             removal_policy=RemovalPolicy.DESTROY,
             auto_delete_objects=True,
         )
+        # The helper Lambda behind auto_delete_objects takes no log group option:
+        # name one after the function and create it before the helper first runs.
+        auto_delete_handler = self.node.find_child(
+            "Custom::S3AutoDeleteObjectsCustomResourceProvider"
+        ).node.find_child("Handler")
+        auto_delete_logs = log_group(
+            "AutoDeleteObjectsLogs", log_group_name=f"/aws/lambda/{auto_delete_handler.ref}"
+        )
+        site_bucket.node.find_child("AutoDeleteObjectsCustomResource").node.add_dependency(
+            auto_delete_logs
+        )
+        # its role is a plain CloudFormation resource, so add the deny as an inline policy
+        self.node.find_child("Custom::S3AutoDeleteObjectsCustomResourceProvider").node.find_child(
+            "Role"
+        ).add_property_override(
+            "Policies",
+            [
+                {
+                    "PolicyName": "DenyCreateLogGroup",
+                    "PolicyDocument": {
+                        "Version": "2012-10-17",
+                        "Statement": [deny_create_log_group.to_statement_json()],
+                    },
+                }
+            ],
+        )
 
         distribution = cloudfront.Distribution(
             self,
@@ -151,7 +202,7 @@ class ChatbotStack(Stack):
 
         # Deploy the frontend assets plus a generated config.js carrying the
         # deploy-time WebSocket URL (unknown until the stage is created above).
-        s3_deployment.BucketDeployment(
+        frontend_deployment = s3_deployment.BucketDeployment(
             self,
             "FrontendDeployment",
             sources=[
@@ -164,7 +215,9 @@ class ChatbotStack(Stack):
             destination_bucket=site_bucket,
             distribution=distribution,
             distribution_paths=["/*"],
+            log_group=log_group("FrontendDeploymentLogs"),
         )
+        frontend_deployment.handler_role.add_to_principal_policy(deny_create_log_group)
 
         # --- Monitoring: alarms (to an SNS topic) and a dashboard ---
         # The topic has no subscription here so that no e-mail address lives in

@@ -9,7 +9,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 - セッション ID をブラウザの localStorage に保持し、再訪時も同じ会話を続ける
 - 認証なしで公開するため、API Gateway のスロットリング（10 req/s, burst 20）とメッセージの長さの上限（2,000 文字）で料金の急増を抑える
 - Bedrock の推定料金（使ったトークン数から計算）とエラー（Lambda・Bedrock の呼び出しの失敗）をアラームで見張り、CloudWatch のダッシュボードにまとめる
-- `cdk deploy` 1 回でインフラ・Lambda・フロントエンドをまとめてデプロイし、`cdk destroy` でデータごと片付く
+- `cdk deploy` 1 回でインフラ・Lambda・フロントエンドをまとめてデプロイし、`cdk destroy` でデータとログごと片付く（Lambda のログは 1 週間で消える）
 
 ## 技術スタック
 
@@ -258,6 +258,7 @@ pytest
 - WebSocket API に接続・切断・`sendMessage` の経路があり、流量制限（10 req/s、burst 20）がかかっている
 - Lambda に、WebSocket で返事を送る権限と、Bedrock をストリーミングで呼ぶ権限がある
 - DynamoDB の TTL が有効で、S3 バケットが非公開になっている
+- すべての Lambda のロググループをスタックで作り、保存期間が 1 週間で、`cdk destroy` で消える
 - 推定料金とエラー（Lambda のエラー + `ModelErrors`）のアラームが SNS トピックに通知し、トピックの購読はコードに含まれていない
 - GitHub Actions 用のロールを引き受けられるのは、このリポジトリの main ブランチだけで、権限は `cdk bootstrap` のロールを引き受けることだけ
 
