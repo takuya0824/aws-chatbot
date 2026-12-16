@@ -317,6 +317,8 @@ def test_api_key_added_later_is_used(app):
 
 def test_text_is_sent_in_batches(app, bedrock, connection, monkeypatch):
     monkeypatch.setattr(app, "STREAM_FLUSH_SECONDS", 60)
+    # 起動してすぐのマシン（時計の値が小さい）でも、最初の断片はすぐ送る
+    monkeypatch.setattr(app.time, "monotonic", lambda: 1.0)
     bedrock.reply("こん", "にち", "は")
 
     app.handler(_event({"message": "こんにちは"}), None)

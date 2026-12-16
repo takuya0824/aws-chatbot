@@ -157,7 +157,7 @@ def _read_stream(stream, send) -> tuple[list[dict], str, dict]:
     stop_reason = ""
     usage = {}
     unsent = ""
-    last_sent = 0.0  # the first text goes out at once
+    last_sent: float | None = None  # None: nothing sent yet, so send at once
 
     def flush() -> None:
         nonlocal unsent, last_sent
@@ -181,7 +181,7 @@ def _read_stream(stream, send) -> tuple[list[dict], str, dict]:
                 text = delta["delta"]["text"]
                 blocks.setdefault(index, {"text": ""})["text"] += text
                 unsent += text
-                if time.monotonic() - last_sent >= STREAM_FLUSH_SECONDS:
+                if last_sent is None or time.monotonic() - last_sent >= STREAM_FLUSH_SECONDS:
                     flush()
             elif "toolUse" in delta["delta"]:
                 blocks[index]["toolUse"]["input"] += delta["delta"]["toolUse"]["input"]
