@@ -12,6 +12,10 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 - Bedrock の推定料金（使ったトークン数から計算）とエラー（Lambda・Bedrock の呼び出しの失敗）をアラームで見張り、CloudWatch のダッシュボードにまとめる
 - `cdk deploy` 1 回でインフラ・Lambda・フロントエンドをまとめてデプロイし、`cdk destroy` でデータとログごと片付く（Lambda のログは 1 週間で消える）
 
+## スクリーンショット
+
+![チャット画面](./docs/images/screenshot.png)
+
 ## 技術スタック
 
 | レイヤー | 技術 | バージョン |
@@ -42,11 +46,11 @@ aws-chatbot/
 ├── backend/
 │   ├── lambda/
 │   │   └── app.py          # Bedrock の返事を WebSocket で流す + DynamoDB の履歴の読み書き
-│   ├── tests/              # Lambda のテスト（pytest。DynamoDB は moto、Bedrock は Stubber で差し替え）
+│   ├── tests/              # Lambda のテスト（pytest。DynamoDB は moto、Bedrock と WebSocket の送信は偽物に差し替え）
 │   └── requirements-dev.txt
 ├── infra/                  # AWS CDK（Python）
 │   ├── app.py              # CDK アプリのエントリポイント（リージョンの指定など）
-│   ├── infra_stack.py      # DynamoDB / Lambda / API Gateway / S3 / CloudFront の定義
+│   ├── infra_stack.py      # DynamoDB / Lambda / API Gateway / S3 / CloudFront / 監視の定義
 │   ├── github_oidc_stack.py # GitHub Actions からデプロイするための OIDC プロバイダーと IAM ロール
 │   ├── tests/              # スタックのテスト（CDK の assertions）
 │   ├── cdk.json
@@ -55,7 +59,7 @@ aws-chatbot/
 ├── .github/workflows/
 │   ├── deploy.yml          # テストと cdk synth、main への push で cdk deploy
 │   └── branch-policy.yml   # PR の向きとブランチ名の検査
-├── docs/images/            # README の画像（アーキテクチャ構成図）
+├── docs/images/            # README の画像（アーキテクチャ構成図・スクリーンショット）
 └── LICENSE                 # MIT License
 ```
 
@@ -230,7 +234,7 @@ AWS にはつながずに、手元だけで動きます。
 
 ### Lambda
 
-DynamoDB は [moto](https://github.com/getmoto/moto)、Bedrock は botocore の `Stubber` で差し替えています。
+DynamoDB と Parameter Store は [moto](https://github.com/getmoto/moto) で、Bedrock・WebSocket への送信・Tavily はテストの中で作った偽物で差し替えています。
 
 ```bash
 cd backend
