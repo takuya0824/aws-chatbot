@@ -7,7 +7,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 - ブラウザのチャット画面から Claude Haiku 4.5（Bedrock Converse API）と会話する
 - 会話履歴を DynamoDB に保存し、直近 10 往復を踏まえて応答する（履歴は TTL で 1 日後に自動削除）
 - セッション ID をブラウザの localStorage に保持し、再訪時も同じ会話を続ける
-- 認証なしで公開するため、API Gateway のスロットリング（10 req/s, burst 20）で料金の急増を抑える
+- 認証なしで公開するため、API Gateway のスロットリング（10 req/s, burst 20）とメッセージの長さの上限（2,000 文字）で料金の急増を抑える
 - `cdk deploy` 1 回でインフラ・Lambda・フロントエンドをまとめてデプロイし、`cdk destroy` でデータごと片付く
 
 ## 技術スタック
@@ -213,7 +213,7 @@ pytest
 
 確かめていること:
 
-- メッセージが空・JSON が壊れているときは 400 を返す
+- メッセージが空・2,000 文字を超える・JSON が壊れているときは 400 を返し、Bedrock を呼ばない
 - `session_id` がなければ UUID を作って返し、user と assistant の発言を同じミリ秒でも順番どおりに保存する（TTL は 1 日後）
 - 履歴は新しい 10 往復分だけを、古い順に Bedrock へ渡す
 - Bedrock の呼び出しに失敗したら 502 を返し、履歴には何も保存しない

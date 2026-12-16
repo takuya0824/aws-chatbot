@@ -70,6 +70,22 @@ def test_blank_message_returns_400(app, bedrock):
     assert json.loads(res["body"]) == {"error": "message is required"}
 
 
+def test_too_long_message_returns_400_without_calling_model(app, bedrock):
+    res = app.handler(_event({"message": "あ" * (app.MAX_MESSAGE_CHARS + 1)}), None)
+
+    assert res["statusCode"] == 400
+    assert json.loads(res["body"]) == {"error": "message must be at most 2000 characters"}
+
+
+def test_message_at_the_limit_is_accepted(app, bedrock):
+    message = "あ" * app.MAX_MESSAGE_CHARS
+    _expect_converse(bedrock, [_user(message)])
+
+    res = app.handler(_event({"message": message}), None)
+
+    assert res["statusCode"] == 200
+
+
 def test_new_conversation_generates_session_id_and_saves_turn(app, bedrock, monkeypatch):
     _expect_converse(bedrock, [_user("はじめまして")])
     # user と assistant の保存が同じミリ秒に起きた場合を再現する
