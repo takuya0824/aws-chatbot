@@ -100,7 +100,7 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-northeast-1
 
-      # API は認証なしで Bedrock を呼べるので、cdk deploy が表示する SiteURL・ApiURL をログに残さない。
+      # API は認証なしで Bedrock を呼べるので、cdk deploy が表示する SiteURL・WebSocketURL をログに残さない。
       # 出力はファイルに書き、失敗したときだけ、URL を含む行を除いて表示する
       - name: cdk deploy
         working-directory: ./infra
@@ -108,6 +108,6 @@ jobs:
           if npx --yes aws-cdk@latest deploy AwsChatbotStack --require-approval never > "$RUNNER_TEMP/cdk-deploy.log" 2>&1; then
             echo "AwsChatbotStack をデプロイしました"
           else
-            grep -v "https://" "$RUNNER_TEMP/cdk-deploy.log"
+            grep -vE "https://|wss://" "$RUNNER_TEMP/cdk-deploy.log"
             exit 1
           fi

@@ -4,11 +4,11 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 
 ## 主な機能
 
-- ブラウザのチャット画面から Claude Haiku 4.5（Bedrock Converse API）と会話する
+- ブラウザのチャット画面から Claude Haiku 4.5 と会話する。返事は生成された分から WebSocket で少しずつ表示する（Bedrock ConverseStream API）
 - 会話履歴を DynamoDB に保存し、直近 10 往復を踏まえて応答する（履歴は TTL で 1 日後に自動削除）
 - セッション ID をブラウザの localStorage に保持し、再訪時も同じ会話を続ける
 - 認証なしで公開するため、API Gateway のスロットリング（10 req/s, burst 20）とメッセージの長さの上限（2,000 文字）で料金の急増を抑える
-- Bedrock の推定料金（使ったトークン数から計算）と API の 5xx をアラームで見張り、CloudWatch のダッシュボードにまとめる
+- Bedrock の推定料金（使ったトークン数から計算）とエラー（Lambda・Bedrock の呼び出しの失敗）をアラームで見張り、CloudWatch のダッシュボードにまとめる
 - `cdk deploy` 1 回でインフラ・Lambda・フロントエンドをまとめてデプロイし、`cdk destroy` でデータごと片付く
 
 ## 技術スタック
@@ -17,9 +17,9 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 |---|---|---|
 | フロントエンド | HTML / CSS / Vanilla JavaScript（ビルド不要） | - |
 | バックエンド | Python（AWS Lambda） | Python 3.12 |
-| LLM | Amazon Bedrock（Converse API、JP クロスリージョン推論プロファイル） | Claude Haiku 4.5 |
+| LLM | Amazon Bedrock（ConverseStream API、JP クロスリージョン推論プロファイル） | Claude Haiku 4.5 |
 | データベース | Amazon DynamoDB（オンデマンド課金 + TTL） | - |
-| API | Amazon API Gateway（HTTP API） | - |
+| API | Amazon API Gateway（WebSocket API） | - |
 | ホスティング | Amazon S3 + CloudFront（OAC） | - |
 | 監視 | Amazon CloudWatch（埋め込みメトリクス形式・アラーム・ダッシュボード）+ Amazon SNS | - |
 | IaC | AWS CDK（Python） | aws-cdk-lib 2.170 以上 |
@@ -39,7 +39,7 @@ aws-chatbot/
 │   └── style.css
 ├── backend/
 │   ├── lambda/
-│   │   └── app.py          # Bedrock Converse API の呼び出し + DynamoDB の履歴の読み書き
+│   │   └── app.py          # Bedrock の返事を WebSocket で流す + DynamoDB の履歴の読み書き
 │   ├── tests/              # Lambda のテスト（pytest。DynamoDB は moto、Bedrock は Stubber で差し替え）
 │   └── requirements-dev.txt
 ├── infra/                  # AWS CDK（Python）
@@ -128,14 +128,15 @@ npx --yes aws-cdk@2 deploy AwsChatbotStack --require-approval never
 
 ```text
 Outputs:
-AwsChatbotStack.ApiURL = https://xxxxxxxxxx.execute-api.ap-northeast-1.amazonaws.com/chat
 AwsChatbotStack.SiteURL = https://xxxxxxxxxxxxxx.cloudfront.net
 AwsChatbotStack.TableName = AwsChatbotStack-ChatHistoryTableXXXXXXXX-XXXXXXXXXXXX
+AwsChatbotStack.WebSocketURL = wss://xxxxxxxxxx.execute-api.ap-northeast-1.amazonaws.com/prod
+AwsChatbotStack.AlarmTopicArn = arn:aws:sns:ap-northeast-1:<account-id>:AwsChatbotStack-AlarmTopicXXXXXXXX-XXXXXXXXXXXX
 ```
 
 - `SiteURL` — チャット画面のCloudFront URL（ブラウザでこれを開く）
-- `ApiURL` — Lambdaを呼び出すAPIエンドポイント
 - `TableName` — DynamoDBテーブル名
+- `WebSocketURL` — チャットの送受信に使う WebSocket API のエンドポイント
 - `AlarmTopicArn` — アラームの通知先の SNS トピック
 
 アラームをメールで受け取るには、デプロイのあとに一度だけ SNS トピックを購読します（メールアドレスをリポジトリに置かないよう、購読はコードに含めていません）。届いた確認メールのリンクを開くと有効になります。
@@ -149,38 +150,40 @@ aws sns subscribe --protocol email --notification-endpoint <your-email> \
 | アラーム | 鳴る条件 |
 |---|---|
 | `BedrockCostAlarm` | 1 時間に使ったトークン数から計算した Bedrock の推定料金が 1 USD 以上（Claude Haiku 4.5 の定価、入力 1 USD・出力 5 USD / 100 万トークンで計算） |
-| `ApiServerErrorAlarm` | API が 5 分間に 1 回でも 5xx を返した（Lambda のエラーや、Bedrock の呼び出しの失敗による 502） |
+| `ChatErrorAlarm` | 5 分間に 1 回でも、Lambda がエラーで終わった、または Bedrock の呼び出しに失敗した（Lambda が `ModelErrors` として記録） |
 
-CloudWatch のダッシュボード `aws-chatbot` で、推定料金・トークン数・API のリクエスト数とエラー数・Lambda の実行時間を見られます。
+CloudWatch のダッシュボード `aws-chatbot` で、推定料金・トークン数・WebSocket の接続数とメッセージ数・エラー数・Lambda の実行時間を見られます。
 
 フロントエンドはS3+CloudFrontへの`BucketDeployment`でCDKが自動的にアップロードするため、
-別途ビルド・デプロイコマンドを実行する必要はありません（`config.js`に`ApiURL`がデプロイ時に自動注入されます）。
+別途ビルド・デプロイコマンドを実行する必要はありません（`config.js`に`WebSocketURL`がデプロイ時に自動注入されます）。
 
 ### 3. 動作確認
 
 `SiteURL`をブラウザで開くだけで動作します（静的サイトなのでローカルビルドは不要）。
 
-フロントエンドを経由せず、APIエンドポイントを直接curlで叩いて疎通確認もできます。
+フロントエンドを経由せず、[wscat](https://github.com/websockets/wscat) で WebSocket API に直接つないで確認することもできます。
 
 ```bash
-curl -s -X POST "<ApiURLの値>" \
-  -H "Content-Type: application/json" \
-  -d '{"message": "こんにちは、自己紹介してください"}'
+npx --yes wscat -c "<WebSocketURLの値>"
+> {"action": "sendMessage", "message": "こんにちは、自己紹介してください"}
 ```
 
-正常なら次のようなJSONが返ります。
+正常なら、返事が少しずつ届き、最後に `done` が届きます。
 
-```json
-{"session_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", "reply": "こんにちは！..."}
+```text
+< {"type": "delta", "text": "こんにちは"}
+< {"type": "delta", "text": "！私は"}
+...
+< {"type": "done", "session_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"}
 ```
 
 同じ`session_id`を指定して再度送信すると、会話履歴（DynamoDB）を踏まえた応答になっているか確認できます。
 
-```bash
-curl -s -X POST "<ApiURLの値>" \
-  -H "Content-Type: application/json" \
-  -d '{"session_id": "<上で返ってきたsession_id>", "message": "さっき何て自己紹介した？"}'
+```text
+> {"action": "sendMessage", "session_id": "<上で返ってきたsession_id>", "message": "さっき何て自己紹介した？"}
 ```
+
+エラーのときは `{"type": "error", "error": "..."}` が届きます。
 
 ### 4. GitHub Actions の変数と Secret の設定（自動デプロイを使う場合）
 
@@ -231,11 +234,13 @@ pytest
 
 確かめていること:
 
-- メッセージが空・2,000 文字を超える・JSON が壊れているときは 400 を返し、Bedrock を呼ばない
+- メッセージが空・2,000 文字を超える・JSON が壊れているときはエラーを送り、Bedrock を呼ばない
+- Bedrock の返事の断片を、届いた順に WebSocket で送り、最後に `done` を送る
 - `session_id` がなければ UUID を作って返し、user と assistant の発言を同じミリ秒でも順番どおりに保存する（TTL は 1 日後）
 - 履歴は新しい 10 往復分だけを、古い順に Bedrock へ渡す
-- Bedrock の呼び出しに失敗したら 502 を返し、履歴には何も保存しない
-- 使ったトークン数を CloudWatch の埋め込みメトリクス形式でログに書く（失敗したときは書かない）
+- Bedrock の呼び出しが（途中でも）失敗したらエラーを送り、履歴には何も保存せず、`ModelErrors` を記録する
+- 返事の途中でブラウザが切断したら、そこで止めて何も保存しない（エラーとして数えない）
+- 使ったトークン数を CloudWatch の埋め込みメトリクス形式でログに書く
 
 ### インフラ（CDK）
 
@@ -249,10 +254,11 @@ pytest
 確かめていること:
 
 - Lambda に JP の推論プロファイルの ID を渡している
-- `bedrock:InvokeModel` の権限が、推論プロファイルと東京・大阪のモデルだけに絞られている
-- API に流量制限（10 req/s、burst 20）がかかっている
+- `bedrock:InvokeModelWithResponseStream` の権限が、推論プロファイルと東京・大阪のモデルだけに絞られている
+- WebSocket API に接続・切断・`sendMessage` の経路があり、流量制限（10 req/s、burst 20）がかかっている
+- Lambda に、WebSocket で返事を送る権限と、Bedrock をストリーミングで呼ぶ権限がある
 - DynamoDB の TTL が有効で、S3 バケットが非公開になっている
-- 推定料金と 5xx のアラームが SNS トピックに通知し、トピックの購読はコードに含まれていない
+- 推定料金とエラー（Lambda のエラー + `ModelErrors`）のアラームが SNS トピックに通知し、トピックの購読はコードに含まれていない
 - GitHub Actions 用のロールを引き受けられるのは、このリポジトリの main ブランチだけで、権限は `cdk bootstrap` のロールを引き受けることだけ
 
 ## CI/CD フロー
@@ -264,7 +270,7 @@ GitHub Actions で次のワークフローが動きます。
 | `deploy.yml` | main・develop 向けの PR、main への push、手動実行で、`backend/`・`infra/`・`frontend/` を変えたとき（リリース PR の develop → main は除く） | `test`: Lambda とインフラのテスト（上の「テスト」と同じもの）と、`cdk synth` による CloudFormation テンプレートの合成。AWS の認証情報は使わない<br>`deploy`: main でだけ、`test` のあとに `cdk deploy AwsChatbotStack` を行う。変数 `AWS_DEPLOY_ROLE_ARN` がなければスキップする |
 | `branch-policy.yml` | main・develop 向けのすべての PR | PR の向き（`feature/*`・`fix/*` → `develop`、`develop` → `main` など）とブランチ名の検査。通らないとマージできない |
 
-API は認証なしで Bedrock を呼べるため、`cdk deploy` が表示する `SiteURL`・`ApiURL` は Actions のログに出しません。URL は手元から `aws cloudformation describe-stacks --stack-name AwsChatbotStack` で確認します。
+API は認証なしで Bedrock を呼べるため、`cdk deploy` が表示する `SiteURL`・`WebSocketURL` は Actions のログに出しません。URL は手元から `aws cloudformation describe-stacks --stack-name AwsChatbotStack` で確認します。
 
 ## ライセンス
 

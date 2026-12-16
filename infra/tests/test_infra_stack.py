@@ -51,7 +51,7 @@ def test_bedrock_permission_is_limited_to_the_model(template):
                 "Statement": Match.array_with(
                     [
                         {
-                            "Action": "bedrock:InvokeModel",
+                            "Action": "bedrock:InvokeModelWithResponseStream",
                             "Effect": "Allow",
                             "Resource": [
                                 f"arn:aws:bedrock:{REGION}:{ACCOUNT}:inference-profile/{INFERENCE_PROFILE_ID}",
@@ -66,10 +66,35 @@ def test_bedrock_permission_is_limited_to_the_model(template):
     )
 
 
+def test_websocket_api_routes_to_lambda(template):
+    template.has_resource_properties(
+        "AWS::ApiGatewayV2::Api",
+        {"ProtocolType": "WEBSOCKET", "RouteSelectionExpression": "$request.body.action"},
+    )
+    for route in ("$connect", "$disconnect", "sendMessage"):
+        template.has_resource_properties("AWS::ApiGatewayV2::Route", {"RouteKey": route})
+
+
 def test_api_is_throttled(template):
     template.has_resource_properties(
         "AWS::ApiGatewayV2::Stage",
-        {"DefaultRouteSettings": {"ThrottlingBurstLimit": 20, "ThrottlingRateLimit": 10}},
+        {
+            "StageName": "prod",
+            "DefaultRouteSettings": {"ThrottlingBurstLimit": 20, "ThrottlingRateLimit": 10},
+        },
+    )
+
+
+def test_lambda_can_reply_over_the_websocket(template):
+    template.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [Match.object_like({"Action": "execute-api:ManageConnections", "Effect": "Allow"})]
+                )
+            }
+        },
     )
 
 
@@ -133,14 +158,29 @@ def test_cost_alarm_estimates_bedrock_cost_from_tokens(template):
     )
 
 
-def test_api_server_error_alarm_notifies_topic(template):
+def test_chat_error_alarm_counts_lambda_and_model_errors(template):
     template.has_resource_properties(
         "AWS::CloudWatch::Alarm",
         {
-            "MetricName": "5xx",
-            "Namespace": "AWS/ApiGateway",
             "Threshold": 1,
             "AlarmActions": [{"Ref": Match.string_like_regexp("^AlarmTopic")}],
+            "Metrics": Match.array_with(
+                [
+                    Match.object_like({"Expression": "FILL(lambdaErrors, 0) + FILL(modelErrors, 0)"}),
+                    Match.object_like(
+                        {
+                            "Id": "modelErrors",
+                            "MetricStat": Match.object_like(
+                                {
+                                    "Metric": Match.object_like(
+                                        {"Namespace": METRICS_NAMESPACE, "MetricName": "ModelErrors"}
+                                    )
+                                }
+                            ),
+                        }
+                    ),
+                ]
+            ),
         },
     )
 
