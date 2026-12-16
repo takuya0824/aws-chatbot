@@ -141,10 +141,3 @@ input.addEventListener("keydown", (event) => {
     form.requestSubmit();
   }
 });
-
-for (const button of document.querySelectorAll(".suggestion")) {
-  button.addEventListener("click", () => {
-    input.value = button.textContent;
-    form.requestSubmit();
-  });
-}
