@@ -47,6 +47,9 @@ aws-chatbot/
 │   ├── cdk.json
 │   ├── requirements.txt
 │   └── requirements-dev.txt
+├── .github/workflows/
+│   ├── deploy.yml          # PR でのテストと cdk synth
+│   └── branch-policy.yml   # PR の向きとブランチ名の検査
 ├── docs/images/            # README の画像（アーキテクチャ構成図）
 └── LICENSE                 # MIT License
 ```
@@ -198,6 +201,17 @@ pytest
 - `bedrock:InvokeModel` の権限が、推論プロファイルと東京・大阪のモデルだけに絞られている
 - API に流量制限（10 req/s、burst 20）がかかっている
 - DynamoDB の TTL が有効で、S3 バケットが非公開になっている
+
+## CI/CD フロー
+
+GitHub Actions で次のワークフローが動きます。
+
+| ワークフロー | 動くとき | 内容 |
+|---|---|---|
+| `deploy.yml` | main・develop 向けの PR で、`backend/`・`infra/`・`frontend/` を変えたとき（リリース PR の develop → main は除く） | Lambda とインフラのテスト（上の「テスト」と同じもの）と、`cdk synth` による CloudFormation テンプレートの合成。AWS の認証情報は使わない |
+| `branch-policy.yml` | main・develop 向けのすべての PR | PR の向き（`feature/*`・`fix/*` → `develop`、`develop` → `main` など）とブランチ名の検査。通らないとマージできない |
+
+デプロイは自動化しておらず、上の「セットアップ手順」のとおり手元から `cdk deploy` で行います。
 
 ## ライセンス
 

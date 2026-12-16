@@ -1,0 +1,52 @@
+name: Deploy
+
+# PR では backend/・infra/・frontend/ を変えたときだけテストと CDK の合成（cdk synth）を行う。
+# リリース PR（develop → main）は develop への PR で確認済みなので実行しない
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "backend/**"
+      - "infra/**"
+      - "frontend/**"
+      - ".github/workflows/deploy.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.head_ref != 'develop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements-dev.txt
+            infra/requirements.txt
+            infra/requirements-dev.txt
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - run: pip install -r requirements-dev.txt
+        working-directory: ./backend
+
+      - run: pytest tests/ -v
+        working-directory: ./backend
+
+      - run: pip install -r requirements-dev.txt
+        working-directory: ./infra
+
+      - run: pytest tests/ -v
+        working-directory: ./infra
+
+      # AWS の認証情報なしで合成できることを確かめる（デプロイはしない）。
+      # CLI は aws-cdk-lib より古いと合成結果を読めないため、最新を使う
+      - run: npx --yes aws-cdk@latest synth --quiet
+        working-directory: ./infra
