@@ -11,6 +11,7 @@ MODEL_ID = os.environ["MODEL_ID"]
 
 HISTORY_TURNS = 10  # number of past user+assistant turns kept as context
 TTL_SECONDS = 60 * 60 * 24  # conversation history expires after 1 day
+MAX_MESSAGE_CHARS = 2000  # the API is unauthenticated: cap the input tokens per request
 
 SYSTEM_PROMPT = (
     "You are a friendly, concise assistant. Keep answers short unless the "
@@ -74,6 +75,10 @@ def handler(event, context):
     user_message = (body.get("message") or "").strip()
     if not user_message:
         return _response(400, {"error": "message is required"})
+    if len(user_message) > MAX_MESSAGE_CHARS:
+        return _response(
+            400, {"error": f"message must be at most {MAX_MESSAGE_CHARS} characters"}
+        )
 
     session_id = body.get("session_id") or str(uuid.uuid4())
 
