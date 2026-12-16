@@ -18,7 +18,7 @@ def _converse_response(text):
     return {
         "output": {"message": {"role": "assistant", "content": [{"text": text}]}},
         "stopReason": "end_turn",
-        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "usage": {"inputTokens": 12, "outputTokens": 34, "totalTokens": 46},
         "metrics": {"latencyMs": 1},
     }
 
@@ -112,6 +112,22 @@ def test_new_conversation_generates_session_id_and_saves_turn(app, bedrock, monk
     assert {i["expire_at"] for i in items} == {int(now) + app.TTL_SECONDS}
 
 
+def _metric_logs(capsys):
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"_aws"' in line]
+
+
+def test_records_token_usage_as_metrics(app, bedrock, capsys):
+    _expect_converse(bedrock, [_user("こんにちは")])
+
+    app.handler(_event({"message": "こんにちは"}), None)
+
+    [log] = _metric_logs(capsys)
+    [directive] = log["_aws"]["CloudWatchMetrics"]
+    assert directive["Namespace"] == "TestChatbot"
+    assert [m["Name"] for m in directive["Metrics"]] == ["InputTokens", "OutputTokens"]
+    assert (log["InputTokens"], log["OutputTokens"]) == (12, 34)
+
+
 def test_sends_only_latest_turns_in_order(app, bedrock):
     turns = app.HISTORY_TURNS + 2
     for n in range(turns):
@@ -137,3 +153,11 @@ def test_model_failure_returns_502_and_saves_nothing(app, bedrock):
     assert res["statusCode"] == 502
     assert json.loads(res["body"])["error"].startswith("model invocation failed")
     assert _items(app, SESSION_ID) == []
+
+
+def test_model_failure_records_no_token_metrics(app, bedrock, capsys):
+    bedrock.add_client_error("converse", service_error_code="ThrottlingException", http_status_code=429)
+
+    app.handler(_event({"session_id": SESSION_ID, "message": "こんにちは"}), None)
+
+    assert _metric_logs(capsys) == []

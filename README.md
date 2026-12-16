@@ -8,6 +8,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 - 会話履歴を DynamoDB に保存し、直近 10 往復を踏まえて応答する（履歴は TTL で 1 日後に自動削除）
 - セッション ID をブラウザの localStorage に保持し、再訪時も同じ会話を続ける
 - 認証なしで公開するため、API Gateway のスロットリング（10 req/s, burst 20）とメッセージの長さの上限（2,000 文字）で料金の急増を抑える
+- Bedrock の推定料金（使ったトークン数から計算）と API の 5xx をアラームで見張り、CloudWatch のダッシュボードにまとめる
 - `cdk deploy` 1 回でインフラ・Lambda・フロントエンドをまとめてデプロイし、`cdk destroy` でデータごと片付く
 
 ## 技術スタック
@@ -20,6 +21,7 @@ Amazon Bedrock の Claude Haiku 4.5 と会話できる、サーバーレスの�
 | データベース | Amazon DynamoDB（オンデマンド課金 + TTL） | - |
 | API | Amazon API Gateway（HTTP API） | - |
 | ホスティング | Amazon S3 + CloudFront（OAC） | - |
+| 監視 | Amazon CloudWatch（埋め込みメトリクス形式・アラーム・ダッシュボード）+ Amazon SNS | - |
 | IaC | AWS CDK（Python） | aws-cdk-lib 2.170 以上 |
 | 認証 | なし | - |
 
@@ -134,6 +136,22 @@ AwsChatbotStack.TableName = AwsChatbotStack-ChatHistoryTableXXXXXXXX-XXXXXXXXXXX
 - `SiteURL` — チャット画面のCloudFront URL（ブラウザでこれを開く）
 - `ApiURL` — Lambdaを呼び出すAPIエンドポイント
 - `TableName` — DynamoDBテーブル名
+- `AlarmTopicArn` — アラームの通知先の SNS トピック
+
+アラームをメールで受け取るには、デプロイのあとに一度だけ SNS トピックを購読します（メールアドレスをリポジトリに置かないよう、購読はコードに含めていません）。届いた確認メールのリンクを開くと有効になります。
+
+```bash
+aws sns subscribe --protocol email --notification-endpoint <your-email> \
+  --topic-arn "$(aws cloudformation describe-stacks --stack-name AwsChatbotStack \
+    --query "Stacks[0].Outputs[?OutputKey=='AlarmTopicArn'].OutputValue" --output text)"
+```
+
+| アラーム | 鳴る条件 |
+|---|---|
+| `BedrockCostAlarm` | 1 時間に使ったトークン数から計算した Bedrock の推定料金が 1 USD 以上（Claude Haiku 4.5 の定価、入力 1 USD・出力 5 USD / 100 万トークンで計算） |
+| `ApiServerErrorAlarm` | API が 5 分間に 1 回でも 5xx を返した（Lambda のエラーや、Bedrock の呼び出しの失敗による 502） |
+
+CloudWatch のダッシュボード `aws-chatbot` で、推定料金・トークン数・API のリクエスト数とエラー数・Lambda の実行時間を見られます。
 
 フロントエンドはS3+CloudFrontへの`BucketDeployment`でCDKが自動的にアップロードするため、
 別途ビルド・デプロイコマンドを実行する必要はありません（`config.js`に`ApiURL`がデプロイ時に自動注入されます）。
@@ -217,6 +235,7 @@ pytest
 - `session_id` がなければ UUID を作って返し、user と assistant の発言を同じミリ秒でも順番どおりに保存する（TTL は 1 日後）
 - 履歴は新しい 10 往復分だけを、古い順に Bedrock へ渡す
 - Bedrock の呼び出しに失敗したら 502 を返し、履歴には何も保存しない
+- 使ったトークン数を CloudWatch の埋め込みメトリクス形式でログに書く（失敗したときは書かない）
 
 ### インフラ（CDK）
 
@@ -233,6 +252,7 @@ pytest
 - `bedrock:InvokeModel` の権限が、推論プロファイルと東京・大阪のモデルだけに絞られている
 - API に流量制限（10 req/s、burst 20）がかかっている
 - DynamoDB の TTL が有効で、S3 バケットが非公開になっている
+- 推定料金と 5xx のアラームが SNS トピックに通知し、トピックの購読はコードに含まれていない
 - GitHub Actions 用のロールを引き受けられるのは、このリポジトリの main ブランチだけで、権限は `cdk bootstrap` のロールを引き受けることだけ
 
 ## CI/CD フロー

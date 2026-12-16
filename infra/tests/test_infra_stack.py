@@ -7,7 +7,13 @@ from aws_cdk.assertions import Match, Template
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from infra_stack import BASE_MODEL_ID, INFERENCE_PROFILE_ID, ChatbotStack  # noqa: E402
+from infra_stack import (  # noqa: E402
+    BASE_MODEL_ID,
+    HOURLY_COST_ALARM_USD,
+    INFERENCE_PROFILE_ID,
+    METRICS_NAMESPACE,
+    ChatbotStack,
+)
 
 ACCOUNT = "123456789012"
 REGION = "ap-northeast-1"
@@ -89,3 +95,56 @@ def test_frontend_bucket_is_private(template):
             }
         },
     )
+
+
+def test_lambda_publishes_metrics_to_namespace(template):
+    template.has_resource_properties(
+        "AWS::Lambda::Function",
+        {"Environment": {"Variables": Match.object_like({"METRICS_NAMESPACE": METRICS_NAMESPACE})}},
+    )
+
+
+def test_cost_alarm_estimates_bedrock_cost_from_tokens(template):
+    template.has_resource_properties(
+        "AWS::CloudWatch::Alarm",
+        {
+            "Threshold": HOURLY_COST_ALARM_USD,
+            "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+            "TreatMissingData": "notBreaching",
+            "AlarmActions": [{"Ref": Match.string_like_regexp("^AlarmTopic")}],
+            "Metrics": Match.array_with(
+                [
+                    Match.object_like(
+                        {
+                            "MetricStat": Match.object_like(
+                                {
+                                    "Metric": Match.object_like(
+                                        {"Namespace": METRICS_NAMESPACE, "MetricName": "InputTokens"}
+                                    ),
+                                    "Period": 3600,
+                                    "Stat": "Sum",
+                                }
+                            )
+                        }
+                    )
+                ]
+            ),
+        },
+    )
+
+
+def test_api_server_error_alarm_notifies_topic(template):
+    template.has_resource_properties(
+        "AWS::CloudWatch::Alarm",
+        {
+            "MetricName": "5xx",
+            "Namespace": "AWS/ApiGateway",
+            "Threshold": 1,
+            "AlarmActions": [{"Ref": Match.string_like_regexp("^AlarmTopic")}],
+        },
+    )
+
+
+def test_alarm_topic_has_no_subscription_in_code(template):
+    template.resource_count_is("AWS::SNS::Topic", 1)
+    template.resource_count_is("AWS::SNS::Subscription", 0)
