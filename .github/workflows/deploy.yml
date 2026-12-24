@@ -23,6 +23,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # CDK の CLI の版（npx で取ってくる）。@latest にすると、知らないうちに中身が変わるので固定する。
+  # aws-cdk-lib（infra/requirements.txt）を新しくして synth が「CLI が古い」で失敗したら、ここも上げる
+  CDK_CLI_VERSION: 2.1152.0
+
 jobs:
   test:
     if: github.head_ref != 'develop'
@@ -57,7 +62,7 @@ jobs:
 
       # AWS の認証情報なしで合成できることを確かめる（デプロイはしない）。
       # CLI は aws-cdk-lib より古いと合成結果を読めないため、最新を使う
-      - run: npx --yes aws-cdk@latest synth --quiet
+      - run: npx --yes "aws-cdk@$CDK_CLI_VERSION" synth --quiet
         working-directory: ./infra
 
   deploy:
@@ -105,7 +110,7 @@ jobs:
       - name: cdk deploy
         working-directory: ./infra
         run: |
-          if npx --yes aws-cdk@latest deploy AwsChatbotStack --require-approval never > "$RUNNER_TEMP/cdk-deploy.log" 2>&1; then
+          if npx --yes "aws-cdk@$CDK_CLI_VERSION" deploy AwsChatbotStack --require-approval never > "$RUNNER_TEMP/cdk-deploy.log" 2>&1; then
             echo "AwsChatbotStack をデプロイしました"
           else
             grep -vE "https://|wss://" "$RUNNER_TEMP/cdk-deploy.log"
