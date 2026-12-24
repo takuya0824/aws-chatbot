@@ -23,14 +23,19 @@ on:
 permissions:
   contents: read
 
+env:
+  # CDK の CLI の版（npx で取ってくる）。@latest にすると、知らないうちに中身が変わるので固定する。
+  # aws-cdk-lib（infra/requirements.txt）を新しくして synth が「CLI が古い」で失敗したら、ここも上げる
+  CDK_CLI_VERSION: 2.1152.0
+
 jobs:
   test:
     if: github.head_ref != 'develop'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -39,7 +44,7 @@ jobs:
             infra/requirements.txt
             infra/requirements-dev.txt
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -57,7 +62,7 @@ jobs:
 
       # AWS の認証情報なしで合成できることを確かめる（デプロイはしない）。
       # CLI は aws-cdk-lib より古いと合成結果を読めないため、最新を使う
-      - run: npx --yes aws-cdk@latest synth --quiet
+      - run: npx --yes "aws-cdk@$CDK_CLI_VERSION" synth --quiet
         working-directory: ./infra
 
   deploy:
@@ -80,22 +85,22 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: infra/requirements.txt
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
       - run: pip install -r requirements.txt
         working-directory: ./infra
 
-      - uses: aws-actions/configure-aws-credentials@v6
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-northeast-1
@@ -105,7 +110,7 @@ jobs:
       - name: cdk deploy
         working-directory: ./infra
         run: |
-          if npx --yes aws-cdk@latest deploy AwsChatbotStack --require-approval never > "$RUNNER_TEMP/cdk-deploy.log" 2>&1; then
+          if npx --yes "aws-cdk@$CDK_CLI_VERSION" deploy AwsChatbotStack --require-approval never > "$RUNNER_TEMP/cdk-deploy.log" 2>&1; then
             echo "AwsChatbotStack をデプロイしました"
           else
             grep -vE "https://|wss://" "$RUNNER_TEMP/cdk-deploy.log"
